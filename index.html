@@ -95,6 +95,12 @@
             <path d="m8 16 2 2M12 12l2 2M16 8l2 2"/>
           </svg>
         </button>
+        <button class="icon-btn" id="tool-topo" title="Mostrar topografia">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m3 19 6-10 4 6 2-3 6 7Z"/>
+            <path d="M3 19h18"/>
+          </svg>
+        </button>
       </div>
 
       <div class="tool-group">
@@ -166,7 +172,13 @@
       </div>
 
       <div id="tab-properties" class="tab-content active">
-        <div id="properties-empty">Nenhum elemento selecionado.<br/>Clique em um elemento no modelo 3D ou na árvore para ver suas propriedades.</div>
+        <div id="properties-empty">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 4h16v16H4z"/>
+            <path d="M8 9h8M8 13h8M8 17h4"/>
+          </svg>
+          <div>Nenhum elemento selecionado.<br/>Clique em um elemento no modelo 3D ou na árvore para ver suas propriedades.</div>
+        </div>
         <div id="properties-content" class="hidden">
           <div id="prop-element-title"></div>
           <div id="prop-element-type"></div>

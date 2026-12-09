@@ -13,19 +13,20 @@ import {
 } from "web-ifc";
 
 // Categorias que ficam ocultas por padrão ao carregar um modelo (elementos
-// de família do Revit que normalmente atrapalham a visualização):
-// Sólido Topográfico, Piso, Telhado e Vazio. O usuário pode trazê-los de
-// volta a qualquer momento com o botão "Restaurar" da barra de ferramentas.
+// de família do Revit que normalmente atrapalham a visualização): Piso,
+// Telhado e Vazio. O usuário pode trazê-los de volta com o botão
+// "Restaurar" da barra de ferramentas. A Topografia (Sólido Topográfico)
+// também fica oculta por padrão, mas tem um botão próprio na barra de
+// ferramentas pra mostrar/ocultar a qualquer momento.
 const DEFAULT_HIDDEN_TYPES = [
   IFCSLAB,
   IFCSLABSTANDARDCASE,
   IFCSLABELEMENTEDCASE,
   IFCROOF,
   IFCROOFTYPE,
-  IFCGEOGRAPHICELEMENT,
-  IFCGEOGRAPHICELEMENTTYPE,
   IFCOPENINGELEMENT,
 ];
+const TOPOGRAPHY_TYPES = [IFCGEOGRAPHICELEMENT, IFCGEOGRAPHICELEMENTTYPE];
 
 /* =====================================================================
    Elementos do DOM
@@ -51,6 +52,7 @@ const toolWireframe = document.getElementById("tool-wireframe");
 const toolSection = document.getElementById("tool-section");
 const toolExplode = document.getElementById("tool-explode");
 const toolMeasure = document.getElementById("tool-measure");
+const toolTopo = document.getElementById("tool-topo");
 const toolTree = document.getElementById("tool-tree");
 const toolReset = document.getElementById("tool-reset");
 
@@ -245,7 +247,8 @@ async function loadIfcFile(file) {
 // "Família:Tipo:ID" (ex.: "Sólido topográfico:Generic - 1000mm:1770586"),
 // então comparamos o primeiro trecho (antes dos ":") com esta lista,
 // ignorando acentos/maiúsculas.
-const DEFAULT_HIDDEN_NAME_PREFIXES = ["solido topografico", "piso", "telhado", "vazio"];
+const DEFAULT_HIDDEN_NAME_PREFIXES = ["piso", "telhado", "vazio"];
+const TOPOGRAPHY_NAME_PREFIX = "solido topografico";
 
 function normalizeForMatch(str) {
   return (str || "")
@@ -264,10 +267,25 @@ function matchesDefaultHiddenName(name) {
   );
 }
 
-// Oculta por padrão os elementos das categorias do Revit "Sólido
-// topográfico", "Piso", "Telhado" e "Vazio", usando o mesmo mecanismo de
-// ocultação (hiddenIds + rebuildVisibilityFilter) já usado pelo botão
-// "Ocultar" — restaurável a qualquer momento pelo botão "Restaurar".
+function matchesTopographyName(name) {
+  const firstSegment = normalizeForMatch(name).split(":")[0].trim();
+  if (!firstSegment) return false;
+  return firstSegment === TOPOGRAPHY_NAME_PREFIX || firstSegment.startsWith(TOPOGRAPHY_NAME_PREFIX + " ");
+}
+
+// ids dos elementos de Sólido Topográfico do modelo atual (populado em
+// applyDefaultCategoryFilters) — usado pelo botão de mostrar/ocultar
+// topografia pra saber o que ligar/desligar, independente das demais
+// categorias ocultas por padrão.
+let topoIds = new Set();
+let topoVisible = false;
+
+// Oculta por padrão os elementos das categorias do Revit "Piso", "Telhado"
+// e "Vazio" (e também a Topografia, que some a propriedade `topoVisible`
+// controla), usando o mesmo mecanismo de ocultação (hiddenIds +
+// rebuildVisibilityFilter) já usado pelo botão "Ocultar" — restaurável a
+// qualquer momento pelo botão "Restaurar", ou, no caso da topografia, pelo
+// botão dedicado na barra de ferramentas.
 //
 // Duas estratégias são combinadas porque o mapeamento de categoria do
 // Revit para classe IFC varia conforme a configuração de exportação:
@@ -279,6 +297,8 @@ function matchesDefaultHiddenName(name) {
 async function applyDefaultCategoryFilters() {
   if (currentModelID === null) return;
   let changed = false;
+  topoIds = new Set();
+  topoVisible = false;
 
   for (const type of DEFAULT_HIDDEN_TYPES) {
     let ids = [];
@@ -289,6 +309,23 @@ async function applyDefaultCategoryFilters() {
     }
     for (const id of ids) {
       if (allElementIds.has(id) && !hiddenIds.has(id)) {
+        hiddenIds.add(id);
+        changed = true;
+      }
+    }
+  }
+
+  for (const type of TOPOGRAPHY_TYPES) {
+    let ids = [];
+    try {
+      ids = (await ifcManager.getAllItemsOfType(currentModelID, type, false)) || [];
+    } catch (e) {
+      ids = [];
+    }
+    for (const id of ids) {
+      if (!allElementIds.has(id)) continue;
+      topoIds.add(id);
+      if (!hiddenIds.has(id)) {
         hiddenIds.add(id);
         changed = true;
       }
@@ -307,10 +344,31 @@ async function applyDefaultCategoryFilters() {
     if (matchesDefaultHiddenName(name)) {
       hiddenIds.add(id);
       changed = true;
+    } else if (matchesTopographyName(name)) {
+      topoIds.add(id);
+      hiddenIds.add(id);
+      changed = true;
     }
   }
 
+  updateTopoToggleUI();
   if (changed) rebuildVisibilityFilter();
+}
+
+// Liga/desliga a visibilidade da topografia (Sólido Topográfico),
+// independente das outras categorias ocultas por padrão.
+function setTopoVisible(visible) {
+  topoVisible = visible;
+  if (visible) topoIds.forEach((id) => hiddenIds.delete(id));
+  else topoIds.forEach((id) => hiddenIds.add(id));
+  rebuildVisibilityFilter();
+  updateTopoToggleUI();
+}
+
+function updateTopoToggleUI() {
+  if (!toolTopo) return;
+  toolTopo.classList.toggle("active", topoVisible);
+  toolTopo.title = topoVisible ? "Ocultar topografia" : "Mostrar topografia";
 }
 
 // Elementos de família "RT_DANO"/"RT_DANOS" (marcações de dano/inspeção)
@@ -679,6 +737,8 @@ async function setExplodeActive(active) {
     // explodir e isolar/ocultar não se combinam neste visualizador
     hiddenIds.clear();
     isolatedId = null;
+    topoVisible = true;
+    updateTopoToggleUI();
     try { ifcManager.removeSubset(currentModelID, undefined, "visible-filtered"); } catch (e) {}
 
     explodeSlider.value = "0";
@@ -760,7 +820,7 @@ function updateMeasureBadge() {
     measureBadge.innerHTML = "Clique no segundo ponto…";
   } else {
     const d = measurePoints[0].distanceTo(measurePoints[1]);
-    measureBadge.innerHTML = "Distância: <strong>" + d.toFixed(3) + " m</strong> &nbsp;·&nbsp; clique para medir novamente";
+    measureBadge.innerHTML = "Distância: <strong>" + d.toFixed(2) + " m</strong> &nbsp;·&nbsp; clique para medir novamente";
   }
 }
 
@@ -801,6 +861,8 @@ function setMeasureActive(active) {
 }
 
 toolMeasure.addEventListener("click", () => setMeasureActive(!measureActive));
+
+toolTopo.addEventListener("click", () => setTopoVisible(!topoVisible));
 
 /* =====================================================================
    Seleção / hover (raycasting)
@@ -999,6 +1061,53 @@ function ifcValueToString(v) {
   return String(v);
 }
 
+// Arredonda valores numéricos (medidas como altura, comprimento, volume
+// etc.) para 2 casas decimais. Só mexe em strings que são um número puro
+// com ponto decimal (ex.: "6.499999999999999" → "6.50"); valores já
+// formatados como texto (com unidade, vírgula decimal, ou sem casas
+// decimais, como um código) ficam como estão.
+function formatNumericValue(value) {
+  if (value === null || value === undefined) return value;
+  const str = String(value).trim();
+  // reconhece números no formato IFC/STEP (ponto decimal, opcionalmente
+  // com expoente, ex.: "6.499999999999999", "10.", "1.5E+02") — não mexe
+  // em textos já formatados com vírgula (padrão brasileiro) nem em
+  // valores sem ponto decimal (códigos, IDs).
+  if (/^-?\d+\.\d*(?:[eE][+-]?\d+)?$/.test(str)) {
+    const num = parseFloat(str);
+    if (!Number.isNaN(num)) return num.toFixed(2);
+  }
+  return value;
+}
+
+// Campos removidos e campos promovidos ao topo especificamente para
+// elementos de Danos (RT_DANO/RT_DANOS), no bloco "Texto" e "Cotas".
+const DANO_REMOVED_FIELDS = {
+  cotas: new Set(["raio"]),
+  texto: new Set(["extensao relativa dano"]),
+};
+const DANO_TOP_FIELDS_TEXTO = ["nome", "hospedeiro", "codigo hospedeiro"];
+
+function processRowsForGroup(psetNameNormalized, rows, isDanoElement) {
+  if (!isDanoElement) return rows;
+  const removed = DANO_REMOVED_FIELDS[psetNameNormalized];
+  let result = removed ? rows.filter(([key]) => !removed.has(normalizeForMatch(key))) : rows;
+
+  if (psetNameNormalized === "texto") {
+    const top = [];
+    const rest = [];
+    result.forEach((row) => {
+      const norm = normalizeForMatch(row[0]);
+      if (DANO_TOP_FIELDS_TEXTO.includes(norm)) top.push(row);
+      else rest.push(row);
+    });
+    top.sort((a, b) => DANO_TOP_FIELDS_TEXTO.indexOf(normalizeForMatch(a[0])) - DANO_TOP_FIELDS_TEXTO.indexOf(normalizeForMatch(b[0])));
+    result = [...top, ...rest];
+  }
+
+  return result;
+}
+
 function showPropertiesEmpty() {
   propertiesEmpty.classList.remove("hidden");
   propertiesContent.classList.add("hidden");
@@ -1049,15 +1158,16 @@ async function showProperties(id) {
     (psets || []).forEach((pset) => {
       const psetName = ifcValueToString(pset.Name) || "Propriedades";
       if (!showGroup(psetName)) return;
-      const rows = [];
+      let rows = [];
       (pset.HasProperties || []).forEach((p) => {
         if (!p || typeof p !== "object") return;
         const key = ifcValueToString(p.Name) || "—";
         let value = null;
         if ("NominalValue" in p) value = ifcValueToString(p.NominalValue);
         else if ("Value" in p) value = ifcValueToString(p.Value);
-        rows.push([key, value]);
+        rows.push([key, formatNumericValue(value)]);
       });
+      rows = processRowsForGroup(normalizeForMatch(psetName), rows, isDanoElement);
       if (rows.length) appendPropGroup(psetName, rows);
     });
 
@@ -1129,6 +1239,8 @@ propHideBtn.addEventListener("click", () => {
 toolReset.addEventListener("click", () => {
   hiddenIds.clear();
   isolatedId = null;
+  topoVisible = true;
+  updateTopoToggleUI();
   rebuildVisibilityFilter();
 });
 
@@ -1329,4 +1441,5 @@ function showToast(message) {
    ===================================================================== */
 initTheme();
 updateGridColor();
+updateTopoToggleUI();
 toolTree.classList.add("active");

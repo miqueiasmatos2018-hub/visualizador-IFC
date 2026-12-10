@@ -226,6 +226,9 @@ async function loadIfcFile(file) {
     await applyFaceColorCoding();
 
     modelBox = new THREE.Box3().setFromObject(model);
+    const modelSize = modelBox.getSize(new THREE.Vector3());
+    bridgeAxis = modelSize.x >= modelSize.z ? "x" : "z";
+    clearViewSlice();
     fitCameraToBox(modelBox);
 
     fileNameEl.textContent = file.name;
@@ -562,6 +565,8 @@ function clearModel() {
   treeRoot.innerHTML = "";
   viewGroups = new Map();
   buildViewButtonsUI();
+  viewClipPlanes = [];
+  applyClipping();
 }
 
 function collectGeometryIds(model) {
@@ -649,26 +654,37 @@ function computeBoxForIds(model, idSet) {
   return box;
 }
 
-// Enquadra a câmera "de frente" para uma caixa — olhando perpendicular ao
-// maior eixo horizontal da caixa (a face larga de uma transição/tramo/
-// apoio), em vez do ângulo isométrico fixo do "Home". Usado pelos botões
-// de vista da aba "Vistas".
-function fitCameraToBoxFromFront(box, margin = 1.6) {
+// Eixo horizontal predominante do modelo inteiro ("x" ou "z") — usado como
+// direção de corte/vista consistente para todos os botões da aba "Vistas"
+// (igual um corte do Revit: sempre perpendicular ao eixo longitudinal da
+// obra, não ao formato de cada grupo individual). Calculado uma vez ao
+// carregar o modelo (ver loadIfcFile).
+let bridgeAxis = "x";
+
+function axisUnitVector(axis) {
+  return axis === "x" ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, 1);
+}
+
+// Enquadra a câmera "de frente" pra uma caixa, olhando ao longo do eixo
+// informado (perpendicular a ele) — usado pelos botões de vista.
+function fitCameraToBoxAlongAxis(box, axis, margin = 1.8) {
   if (!box || box.isEmpty()) return;
   const size = new THREE.Vector3();
   const center = new THREE.Vector3();
   box.getSize(size);
   box.getCenter(center);
 
-  const dir =
-    size.x >= size.z
-      ? new THREE.Vector3(0, 0.22, 1) // eixo comprido é X → olha ao longo de Z
-      : new THREE.Vector3(1, 0.22, 0); // eixo comprido é Z → olha ao longo de X
+  const dir = axisUnitVector(axis).clone();
+  dir.y = 0.22;
   dir.normalize();
 
-  const maxDim = Math.max(size.x, size.y, size.z, 0.5);
+  // a distância de enquadramento ignora a espessura ao longo do eixo de
+  // corte (que agora é só uma fatia fina) e considera a largura/altura
+  // reais do grupo, senão o zoom ficaria exagerado.
+  const widthAxisSize = axis === "x" ? size.z : size.x;
+  const frameDim = Math.max(widthAxisSize, size.y, 1.0);
   const fov = camera.fov * (Math.PI / 180);
-  let dist = (maxDim / 2) / Math.tan(fov / 2);
+  let dist = (frameDim / 2) / Math.tan(fov / 2);
   dist *= margin;
 
   camera.position.copy(center).addScaledVector(dir, dist);
@@ -680,10 +696,43 @@ function fitCameraToBoxFromFront(box, margin = 1.6) {
   controls.update();
 }
 
+// Planos de corte usados pelos botões de vista (independentes do plano de
+// corte manual da ferramenta "Plano de corte") — formam uma "fatia" fina
+// em torno do grupo selecionado, perpendicular ao eixo longitudinal do
+// modelo, pra que elementos vizinhos não fiquem na frente tapando a vista
+// (igual um corte/planta do Revit, que só mostra o que está na fatia).
+let viewClipPlanes = [];
+
+function setViewSlice(box, axis) {
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+
+  const axisKey = axis;
+  const groupThickness = size[axisKey] || 0;
+  const halfThickness = Math.max(groupThickness * 0.75, 0.6);
+  const centerCoord = center[axisKey];
+  const axisVec = axisUnitVector(axis);
+
+  const planeNear = new THREE.Plane(axisVec.clone(), -(centerCoord - halfThickness));
+  const planeFar = new THREE.Plane(axisVec.clone().negate(), centerCoord + halfThickness);
+  viewClipPlanes = [planeNear, planeFar];
+  applyClipping();
+}
+
+function clearViewSlice() {
+  if (!viewClipPlanes.length) return;
+  viewClipPlanes = [];
+  applyClipping();
+}
+
 function focusViewGroup(ids) {
   if (!currentModel || !ids || !ids.size) return;
   const box = computeBoxForIds(currentModel, ids);
-  if (box) fitCameraToBoxFromFront(box);
+  if (!box) return;
+  fitCameraToBoxAlongAxis(box, bridgeAxis);
+  setViewSlice(box, bridgeAxis);
 }
 
 function naturalCompare(a, b) {
@@ -732,6 +781,7 @@ function buildViewButtonsUI() {
 }
 
 toolHome.addEventListener("click", () => {
+  clearViewSlice();
   if (modelBox) fitCameraToBox(modelBox);
 });
 
@@ -786,8 +836,8 @@ function updateClipPlaneFromSlider() {
 }
 
 function applyClipping() {
-  renderer.localClippingEnabled = sectionActive;
-  const planes = sectionActive ? [clipPlane] : [];
+  const planes = [...(sectionActive ? [clipPlane] : []), ...viewClipPlanes];
+  renderer.localClippingEnabled = planes.length > 0;
   if (currentModel) {
     const materials = Array.isArray(currentModel.material) ? currentModel.material : [currentModel.material];
     materials.forEach((m) => { if (m) { m.clippingPlanes = planes; m.clipShadows = true; } });
@@ -1389,6 +1439,7 @@ toolReset.addEventListener("click", () => {
   isolatedId = null;
   topoVisible = true;
   updateTopoToggleUI();
+  clearViewSlice();
   rebuildVisibilityFilter();
 });
 

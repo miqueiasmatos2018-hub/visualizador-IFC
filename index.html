@@ -169,6 +169,7 @@
       <div id="sidebar-tabs">
         <button data-tab="properties" class="active">Propriedades</button>
         <button data-tab="tree">Modelo</button>
+        <button data-tab="views">Vistas</button>
       </div>
 
       <div id="tab-properties" class="tab-content active">
@@ -193,6 +194,17 @@
 
       <div id="tab-tree" class="tab-content">
         <div id="tree-root"></div>
+      </div>
+
+      <div id="tab-views" class="tab-content">
+        <div id="views-empty">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 9l9-6 9 6-9 6-9-6Z"/>
+            <path d="M3 9v6l9 6 9-6V9"/>
+          </svg>
+          <div>Nenhuma vista disponível.<br/>Nenhum elemento com campos de Tramo, Transição ou Apoio foi encontrado neste modelo.</div>
+        </div>
+        <div id="views-content" class="hidden"></div>
       </div>
     </aside>
 

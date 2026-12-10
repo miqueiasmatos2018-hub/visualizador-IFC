@@ -2,14 +2,9 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { IFCLoader } from "web-ifc-three/IFCLoader";
 import {
-  IFCSLAB,
-  IFCSLABSTANDARDCASE,
-  IFCSLABELEMENTEDCASE,
-  IFCROOF,
-  IFCROOFTYPE,
+  IFCOPENINGELEMENT,
   IFCGEOGRAPHICELEMENT,
   IFCGEOGRAPHICELEMENTTYPE,
-  IFCOPENINGELEMENT,
 } from "web-ifc";
 
 // Categorias que ficam ocultas por padrão ao carregar um modelo (elementos
@@ -18,14 +13,15 @@ import {
 // "Restaurar" da barra de ferramentas. A Topografia (Sólido Topográfico)
 // também fica oculta por padrão, mas tem um botão próprio na barra de
 // ferramentas pra mostrar/ocultar a qualquer momento.
-const DEFAULT_HIDDEN_TYPES = [
-  IFCSLAB,
-  IFCSLABSTANDARDCASE,
-  IFCSLABELEMENTEDCASE,
-  IFCROOF,
-  IFCROOFTYPE,
-  IFCOPENINGELEMENT,
-];
+//
+// Importante: "Piso" e "Telhado" são reconhecidos só pelo Nome do
+// elemento (ver DEFAULT_HIDDEN_NAME_PREFIXES), nunca pela classe IFC —
+// classes como IfcSlab/IfcRoof também são usadas por lajes e coberturas
+// estruturais legítimas que não são a família "Piso"/"Telhado" do Revit
+// e que não devem ficar ocultas. "Vazio" é a exceção: elementos
+// IfcOpeningElement são sempre aberturas/vãos, então ocultamos também
+// pela classe IFC.
+const DEFAULT_HIDDEN_TYPES = [IFCOPENINGELEMENT];
 const TOPOGRAPHY_TYPES = [IFCGEOGRAPHICELEMENT, IFCGEOGRAPHICELEMENTTYPE];
 
 /* =====================================================================
@@ -70,6 +66,9 @@ const sidebar = document.getElementById("sidebar");
 const sidebarTabs = document.querySelectorAll("#sidebar-tabs button");
 const tabProperties = document.getElementById("tab-properties");
 const tabTree = document.getElementById("tab-tree");
+const tabViews = document.getElementById("tab-views");
+const viewsEmpty = document.getElementById("views-empty");
+const viewsContent = document.getElementById("views-content");
 
 const propertiesEmpty = document.getElementById("properties-empty");
 const propertiesContent = document.getElementById("properties-content");
@@ -401,14 +400,60 @@ function findFaceValue(psets) {
   return null;
 }
 
+// Extrai a letra do FACE a partir do próprio Nome do elemento (ex.:
+// "RT_DANO_FACE:RT_DANO_FACE_C_DANO_RETANGULAR:5055903" → "C"), pra
+// quando a propriedade "FACE" não existir ou estiver vazia — o Revit
+// sempre grava "FACE_X"/"FACE X" em algum trecho do Nome.
+function extractFaceLetterFromName(name) {
+  const normalized = normalizeForMatch(name).replace(/_/g, " ");
+  const match = normalized.match(/\bface\s*([a-f])\b/);
+  return match ? match[1].toUpperCase() : null;
+}
+
 // mapa letra do parâmetro FACE -> id(s) de elementos com essa letra,
 // calculado uma vez ao carregar o modelo e reaplicado (updateFaceColorSubsets)
 // sempre que a visibilidade muda (ocultar/isolar/restaurar), pra a cor
 // nunca "vazar" pra fora do que está de fato visível na cena.
 let faceColorAssignments = new Map();
 
+// Campos de texto usados para agrupar elementos em "vistas" de navegação
+// rápida (aba "Vistas" na barra lateral) — lidos do bloco "Texto" de
+// qualquer elemento do modelo, igual o Revit grava TRAMO/TRANSIÇÃO/APOIO.
+const VIEW_GROUP_FIELDS = [
+  { key: "tramo", label: "Tramo" },
+  { key: "transicao", label: "Transição" },
+  { key: "apoio", label: "Apoio" },
+];
+
+// viewGroups: Map<fieldKey, Map<valorNormalizado, { label, value, ids: Set }>>
+let viewGroups = new Map();
+
+function extractViewGroupFields(psets) {
+  const found = {};
+  for (const pset of psets || []) {
+    const psetName = normalizeForMatch(ifcValueToString(pset && pset.Name) || "");
+    if (psetName !== "texto") continue;
+    for (const p of (pset && pset.HasProperties) || []) {
+      if (!p || typeof p !== "object") continue;
+      const keyNorm = normalizeForMatch(ifcValueToString(p.Name) || "");
+      const fieldDef = VIEW_GROUP_FIELDS.find((f) => f.key === keyNorm);
+      if (!fieldDef) continue;
+      const rawValue = ifcValueToString("NominalValue" in p ? p.NominalValue : p.Value);
+      const trimmed = (rawValue || "").toString().trim();
+      if (!trimmed || normalizeForMatch(trimmed) === "null") continue;
+      found[fieldDef.key] = { label: fieldDef.label, value: trimmed };
+    }
+  }
+  return found;
+}
+
+// Único laço que passa por todos os elementos do modelo buscando, de uma
+// vez, (1) a cor por FACE dos elementos de Dano e (2) os campos
+// Tramo/Transição/Apoio usados nos botões de vista — evita duas
+// varreduras completas do modelo.
 async function applyFaceColorCoding() {
   faceColorAssignments = new Map();
+  viewGroups = new Map();
   if (currentModelID === null) return;
 
   for (const id of allElementIds) {
@@ -419,23 +464,42 @@ async function applyFaceColorCoding() {
     } catch (e) {
       continue;
     }
-    if (!matchesRtDanoFamily(name)) continue;
 
-    let faceValue = null;
+    const isDano = matchesRtDanoFamily(name);
+
+    let psets = null;
     try {
-      const psets = await ifcManager.getPropertySets(currentModelID, id, true);
-      faceValue = findFaceValue(psets);
+      psets = await ifcManager.getPropertySets(currentModelID, id, true);
     } catch (e) {
-      faceValue = null;
+      psets = null;
     }
 
-    const letter = (faceValue || "").toString().trim().toUpperCase();
-    if (!FACE_COLOR_MATERIALS[letter]) continue;
-    if (!faceColorAssignments.has(letter)) faceColorAssignments.set(letter, new Set());
-    faceColorAssignments.get(letter).add(id);
+    if (isDano) {
+      let letter = (findFaceValue(psets) || "").toString().trim().toUpperCase();
+      if (!FACE_COLOR_MATERIALS[letter]) {
+        // propriedade "FACE" ausente/vazia ou com valor inesperado — tenta
+        // extrair a letra diretamente do Nome do elemento.
+        letter = extractFaceLetterFromName(name) || "";
+      }
+      if (FACE_COLOR_MATERIALS[letter]) {
+        if (!faceColorAssignments.has(letter)) faceColorAssignments.set(letter, new Set());
+        faceColorAssignments.get(letter).add(id);
+      }
+    }
+
+    const groupFields = extractViewGroupFields(psets);
+    Object.keys(groupFields).forEach((fieldKey) => {
+      const { label, value } = groupFields[fieldKey];
+      const normValue = normalizeForMatch(value);
+      if (!viewGroups.has(fieldKey)) viewGroups.set(fieldKey, new Map());
+      const valueMap = viewGroups.get(fieldKey);
+      if (!valueMap.has(normValue)) valueMap.set(normValue, { label, value, ids: new Set() });
+      valueMap.get(normValue).ids.add(id);
+    });
   }
 
   updateFaceColorSubsets();
+  buildViewButtonsUI();
 }
 
 // Recria os subsets de cor por letra do FACE considerando apenas os ids
@@ -496,6 +560,8 @@ function clearModel() {
   updateMeasureBadge();
   showPropertiesEmpty();
   treeRoot.innerHTML = "";
+  viewGroups = new Map();
+  buildViewButtonsUI();
 }
 
 function collectGeometryIds(model) {
@@ -581,6 +647,88 @@ function computeBoxForIds(model, idSet) {
   if (!any) return null;
   box.applyMatrix4(model.matrixWorld);
   return box;
+}
+
+// Enquadra a câmera "de frente" para uma caixa — olhando perpendicular ao
+// maior eixo horizontal da caixa (a face larga de uma transição/tramo/
+// apoio), em vez do ângulo isométrico fixo do "Home". Usado pelos botões
+// de vista da aba "Vistas".
+function fitCameraToBoxFromFront(box, margin = 1.6) {
+  if (!box || box.isEmpty()) return;
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+
+  const dir =
+    size.x >= size.z
+      ? new THREE.Vector3(0, 0.22, 1) // eixo comprido é X → olha ao longo de Z
+      : new THREE.Vector3(1, 0.22, 0); // eixo comprido é Z → olha ao longo de X
+  dir.normalize();
+
+  const maxDim = Math.max(size.x, size.y, size.z, 0.5);
+  const fov = camera.fov * (Math.PI / 180);
+  let dist = (maxDim / 2) / Math.tan(fov / 2);
+  dist *= margin;
+
+  camera.position.copy(center).addScaledVector(dir, dist);
+  camera.near = Math.max(dist / 1000, 0.01);
+  camera.far = dist * 1000;
+  camera.updateProjectionMatrix();
+
+  controls.target.copy(center);
+  controls.update();
+}
+
+function focusViewGroup(ids) {
+  if (!currentModel || !ids || !ids.size) return;
+  const box = computeBoxForIds(currentModel, ids);
+  if (box) fitCameraToBoxFromFront(box);
+}
+
+function naturalCompare(a, b) {
+  return a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" });
+}
+
+// Monta os botões da aba "Vistas" a partir de viewGroups (populado em
+// applyFaceColorCoding, junto com a cor dos Danos, pra evitar uma segunda
+// varredura completa do modelo). Um grupo por campo (Tramo/Transição/
+// Apoio), com um botão por valor distinto encontrado.
+function buildViewButtonsUI() {
+  viewsContent.innerHTML = "";
+  const fieldKeys = VIEW_GROUP_FIELDS.map((f) => f.key).filter((k) => viewGroups.has(k) && viewGroups.get(k).size);
+
+  if (!fieldKeys.length) {
+    viewsEmpty.classList.remove("hidden");
+    viewsContent.classList.add("hidden");
+    return;
+  }
+  viewsEmpty.classList.add("hidden");
+  viewsContent.classList.remove("hidden");
+
+  fieldKeys.forEach((fieldKey) => {
+    const valueMap = viewGroups.get(fieldKey);
+    const entries = Array.from(valueMap.values()).sort((a, b) => naturalCompare(a.value, b.value));
+    const fieldLabel = entries[0].label;
+
+    const groupEl = document.createElement("div");
+    groupEl.className = "view-group";
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "view-group-title";
+    titleEl.textContent = fieldLabel;
+    groupEl.appendChild(titleEl);
+
+    entries.forEach((entry) => {
+      const btn = document.createElement("button");
+      btn.className = "view-btn";
+      btn.textContent = (fieldLabel + " " + entry.value).toUpperCase();
+      btn.addEventListener("click", () => focusViewGroup(entry.ids));
+      groupEl.appendChild(btn);
+    });
+
+    viewsContent.appendChild(groupEl);
+  });
 }
 
 toolHome.addEventListener("click", () => {
@@ -1409,6 +1557,7 @@ sidebarTabs.forEach((btn) => {
     const tab = btn.dataset.tab;
     tabProperties.classList.toggle("active", tab === "properties");
     tabTree.classList.toggle("active", tab === "tree");
+    tabViews.classList.toggle("active", tab === "views");
   });
 });
 

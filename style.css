@@ -300,6 +300,55 @@ button {
   cursor: crosshair;
 }
 
+#minimap-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 8px 0;
+}
+
+.minimap-step {
+  flex-shrink: 0;
+  width: 26px;
+  height: 20px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1;
+  padding: 0;
+}
+
+.minimap-step:hover:not(:disabled) { background: var(--panel-alt); color: var(--accent); }
+.minimap-step:disabled { opacity: 0.4; cursor: default; }
+.minimap-step.hidden { display: none; }
+
+#minimap-track {
+  position: relative;
+  flex: 1;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+
+#minimap-thumb {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  left: 0;
+  width: 100%;
+  border-radius: 4px;
+  background: var(--text-dim);
+  opacity: 0.55;
+  cursor: grab;
+}
+
+#minimap-thumb:hover, #minimap-thumb.dragging { opacity: 0.85; }
+#minimap-thumb.dragging { cursor: grabbing; }
+
 #minimap-hint {
   font-size: 11px;
   color: var(--text-dim);
@@ -310,7 +359,56 @@ button {
 }
 
 #minimap.collapsed #minimap-canvas,
-#minimap.collapsed #minimap-hint { display: none; }
+#minimap.collapsed #minimap-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 8px 0;
+}
+
+.minimap-step {
+  flex-shrink: 0;
+  width: 26px;
+  height: 20px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1;
+  padding: 0;
+}
+
+.minimap-step:hover:not(:disabled) { background: var(--panel-alt); color: var(--accent); }
+.minimap-step:disabled { opacity: 0.4; cursor: default; }
+.minimap-step.hidden { display: none; }
+
+#minimap-track {
+  position: relative;
+  flex: 1;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+
+#minimap-thumb {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  left: 0;
+  width: 100%;
+  border-radius: 4px;
+  background: var(--text-dim);
+  opacity: 0.55;
+  cursor: grab;
+}
+
+#minimap-thumb:hover, #minimap-thumb.dragging { opacity: 0.85; }
+#minimap-thumb.dragging { cursor: grabbing; }
+
+#minimap-hint { display: none; }
 
 /* ------------------------------------------------------------- viewport */
 

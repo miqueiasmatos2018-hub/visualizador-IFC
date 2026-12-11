@@ -1637,12 +1637,52 @@ function setMinimapHint(text) {
   minimapHint.textContent = text || (minimapMode === "long" ? MINIMAP_HINT_LONG : MINIMAP_HINT_PLAN);
 }
 
+// zoom e deslocamento horizontal da mini planta (roda do mouse, arrastar
+// e barra de rolagem). A base é o enquadramento da obra inteira.
+let miniZoom = 1;
+let miniPan = 0;          // deslocamento ao longo da horizontal da mini
+let miniBase = null;      // { pos, right, halfW, contentW }
+
 function fitMiniCamera() {
   if (!miniDef || extentsEmpty(miniDef.ext)) return;
   const w = minimapCanvas.clientWidth || 250;
   const h = minimapCanvas.clientHeight || 150;
-  placeOrthoCamera(miniCamera, miniDef.ext, miniDef.forward, miniDef.up, w / h, 1.08);
+  const halfH = placeOrthoCamera(miniCamera, miniDef.ext, miniDef.forward, miniDef.up, w / h, 1.08);
+  const contentH = Math.max(miniDef.ext.uMax - miniDef.ext.uMin, 0.5);
+  miniBase = {
+    pos: miniCamera.position.clone(),
+    right: viewRight(miniDef.forward, miniDef.up),
+    halfW: halfH * (w / h),
+    contentW: miniDef.ext.rMax - miniDef.ext.rMin,
+    // zoom máximo: até a altura da obra preencher a mini (a altura inteira
+    // fica sempre visível; daí em diante rola-se na horizontal)
+    maxZoom: Math.max(1, (2 * halfH) / (contentH * 1.15)),
+  };
+  applyMiniView();
+}
+
+function miniMaxPan() {
+  if (!miniBase) return 0;
+  const visHalf = miniBase.halfW / miniZoom;
+  return Math.max(0, miniBase.contentW / 2 + miniBase.contentW * 0.02 - visHalf);
+}
+
+function applyMiniView() {
+  if (!miniBase) return;
+  miniZoom = Math.min(Math.max(miniZoom, 1), miniBase.maxZoom);
+  const maxPan = miniMaxPan();
+  miniPan = Math.min(Math.max(miniPan, -maxPan), maxPan);
+  miniCamera.zoom = miniZoom;
+  miniCamera.position.copy(miniBase.pos).addScaledVector(miniBase.right, miniPan);
+  miniCamera.updateProjectionMatrix();
+  miniCamera.updateMatrixWorld();
+  updateMinimapScrollbar();
   minimapDirty = true;
+}
+
+function resetMiniView() {
+  miniZoom = 1;
+  miniPan = 0;
 }
 
 // a planta muda quando a visibilidade ou o tema mudam
@@ -1691,6 +1731,7 @@ function rebuildMinimap() {
     miniDef = miniPlanCache.def;
   }
   minimapModeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === (miniLongRoot ? "long" : "plan")));
+  updateTramoButtons();
   setMinimapHint();
   fitMiniCamera();
   updateMinimapMarker();
@@ -1701,6 +1742,7 @@ function setMinimapMode(mode) {
   const next = mode === "long" && minimapLongAvailable ? "long" : "plan";
   if (next === minimapMode && (next === "plan" || miniLongRoot)) return;
   minimapMode = next;
+  resetMiniView();
   rebuildMinimap();
 }
 
@@ -1906,9 +1948,21 @@ function zoomMainToTramo(t) {
   ext.rMax = Math.max(a, b);
   fitOrthoToExtents(ext, view2D.forward, view2D.up, 1.04);
   setMinimapHint("Zoom: " + t.label);
+  // mini planta com zoom: rola até o tramo escolhido
+  if (miniBase && miniZoom > 1) {
+    const mid = ((t.lo + t.hi) / 2) * bridgeDirection().dot(miniBase.right);
+    const baseMid = miniBase.pos.dot(miniBase.right);
+    miniPan = mid - baseMid;
+    applyMiniView();
+  }
+  const list = tramosOnScreen();
+  const idx = list.findIndex((x) => x.label === t.label);
+  currentTramoIdx = idx >= 0 ? idx : null;
+  updateTramoButtons();
 }
 
 minimapCanvas.addEventListener("click", (e) => {
+  if (miniDragMoved) { miniDragMoved = false; return; }   // foi arrasto, não clique
   if (miniLongRoot) {
     const t = minimapTramoAt(e.clientX, e.clientY);
     if (t) zoomMainToTramo(t);
@@ -1917,6 +1971,133 @@ minimapCanvas.addEventListener("click", (e) => {
   const spec = minimapPlanTarget(e.clientX, e.clientY);
   if (spec) enter2DView(spec);
 });
+
+
+// roda do mouse: zoom na mini planta, centrado no cursor
+minimapCanvas.addEventListener("wheel", (e) => {
+  if (!miniBase) return;
+  e.preventDefault();
+  const at = () => {
+    const p = minimapNDC(e.clientX, e.clientY).clone();
+    return new THREE.Vector3(p.x, p.y, 0).unproject(miniCamera).dot(miniBase.right);
+  };
+  const before = at();
+  miniZoom *= Math.exp(-e.deltaY * 0.0015);
+  applyMiniView();
+  const after = at();
+  miniPan += before - after;
+  applyMiniView();
+}, { passive: false });
+
+// arrastar na mini planta rola na horizontal (um clique sem arrastar
+// continua abrindo o corte / dando zoom no tramo)
+let miniDrag = null;
+let miniDragMoved = false;
+minimapCanvas.addEventListener("pointerdown", (e) => {
+  if (!miniBase) return;
+  miniDrag = { x: e.clientX, pan: miniPan };
+  miniDragMoved = false;
+});
+window.addEventListener("pointermove", (e) => {
+  if (!miniDrag || !miniBase) return;
+  const dx = e.clientX - miniDrag.x;
+  if (Math.abs(dx) > 4) miniDragMoved = true;
+  if (!miniDragMoved) return;
+  const worldPerPx = (2 * miniBase.halfW / miniZoom) / (minimapCanvas.clientWidth || 1);
+  miniPan = miniDrag.pan - dx * worldPerPx;
+  applyMiniView();
+});
+window.addEventListener("pointerup", () => { miniDrag = null; });
+
+// barra de rolagem
+const minimapTrack = document.getElementById("minimap-track");
+const minimapThumb = document.getElementById("minimap-thumb");
+const minimapPrev = document.getElementById("minimap-prev");
+const minimapNext = document.getElementById("minimap-next");
+
+function scrollGeometry() {
+  const visW = 2 * miniBase.halfW / miniZoom;
+  const maxPan = miniMaxPan();
+  const total = visW + 2 * maxPan;
+  return { visW, maxPan, total };
+}
+
+function updateMinimapScrollbar() {
+  if (!miniBase) return;
+  const { visW, maxPan, total } = scrollGeometry();
+  minimapThumb.style.width = (visW / total) * 100 + "%";
+  minimapThumb.style.left = ((miniPan + maxPan) / total) * 100 + "%";
+  minimapTrack.classList.toggle("disabled", maxPan <= 0);
+}
+
+let thumbDrag = null;
+minimapThumb.addEventListener("pointerdown", (e) => {
+  if (!miniBase) return;
+  e.stopPropagation();
+  thumbDrag = { x: e.clientX, pan: miniPan };
+  minimapThumb.classList.add("dragging");
+  minimapThumb.setPointerCapture(e.pointerId);
+});
+minimapThumb.addEventListener("pointermove", (e) => {
+  if (!thumbDrag) return;
+  const { total } = scrollGeometry();
+  miniPan = thumbDrag.pan + ((e.clientX - thumbDrag.x) / minimapTrack.clientWidth) * total;
+  applyMiniView();
+});
+minimapThumb.addEventListener("pointerup", () => { thumbDrag = null; minimapThumb.classList.remove("dragging"); });
+minimapTrack.addEventListener("pointerdown", (e) => {
+  if (!miniBase || e.target !== minimapTrack) return;
+  // clique na trilha: centraliza a janela ali
+  const { maxPan, total } = scrollGeometry();
+  const frac = (e.clientX - minimapTrack.getBoundingClientRect().left) / minimapTrack.clientWidth;
+  miniPan = frac * total - total / 2;
+  miniPan = Math.min(Math.max(miniPan, -maxPan), maxPan);
+  applyMiniView();
+});
+
+// tramos na ordem em que aparecem na tela (esquerda → direita)
+let currentTramoIdx = null;
+function tramosOnScreen() {
+  const m = viewGroups.get("tramo");
+  if (!m || !view2D) return [];
+  const A = bridgeDirection();
+  const sgn = A.dot(viewRight(view2D.forward, view2D.up)) >= 0 ? 1 : -1;
+  const out = [];
+  m.forEach((entry) => {
+    if (!entry._rangeA) entry._rangeA = rangeAlongIds(entry.ids, A);
+    if (!entry._rangeA) return;
+    const [lo, hi] = entry._rangeA;
+    out.push({ lo, hi, label: (entry.label + " " + entry.value).toUpperCase(), screen: ((lo + hi) / 2) * sgn });
+  });
+  out.sort((a, b) => a.screen - b.screen);
+  return out;
+}
+
+function updateTramoButtons() {
+  const list = miniLongRoot ? tramosOnScreen() : [];
+  const show = list.length > 0;
+  minimapPrev.classList.toggle("hidden", !show);
+  minimapNext.classList.toggle("hidden", !show);
+  if (!show) return;
+  // os botões seguem a tela: ‹ vai para o tramo à esquerda, › para o da
+  // direita. "Anterior/seguinte" depende de qual lado se está olhando.
+  const crescenteToRight = bridgeDirection().dot(viewRight(view2D.forward, view2D.up)) >= 0;
+  minimapPrev.title = crescenteToRight ? "Tramo anterior" : "Tramo seguinte";
+  minimapNext.title = crescenteToRight ? "Tramo seguinte" : "Tramo anterior";
+  minimapPrev.disabled = currentTramoIdx !== null && currentTramoIdx <= 0;
+  minimapNext.disabled = currentTramoIdx !== null && currentTramoIdx >= list.length - 1;
+}
+
+function stepTramo(delta) {
+  const list = tramosOnScreen();
+  if (!list.length) return;
+  let idx;
+  if (currentTramoIdx === null) idx = delta > 0 ? 0 : list.length - 1;
+  else idx = Math.min(Math.max(currentTramoIdx + delta, 0), list.length - 1);
+  zoomMainToTramo(list[idx]);
+}
+minimapPrev.addEventListener("click", () => stepTramo(-1));
+minimapNext.addEventListener("click", () => stepTramo(1));
 
 let miniHoverPending = false;
 minimapCanvas.addEventListener("pointermove", (e) => {
@@ -1948,7 +2129,12 @@ function syncMinimapToView() {
   minimapLongAvailable = longKind;
   minimapLongBtn.classList.toggle("hidden", !longKind);
   if (longKind) minimapLongBtn.textContent = view2D.kind === "side" ? "Lateral" : "Longitudinal";
+  const prevKey = syncMinimapToView.lastKey;
+  const key = view2D ? (view2D.kind + ":" + (view2D.axis || "") + ":" + (view2D.spec && view2D.spec.key)) : "3d";
+  if (key !== prevKey) resetMiniView();
+  syncMinimapToView.lastKey = key;
   minimapMode = longKind ? "long" : "plan";
+  currentTramoIdx = null;
   rebuildMinimap();
 }
 

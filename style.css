@@ -23,7 +23,7 @@
   --header-h: 48px;
   --toolbar-w: 52px;
   --sidebar-w: 320px;
-  --views-w: 232px;
+  --views-w: 268px;
 }
 
 :root[data-theme="dark"] {
@@ -235,16 +235,8 @@ button {
 /* ------------------------------------------------------------ mini planta */
 
 #minimap {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  width: 300px;
-  background: transparent;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  overflow: hidden;
-  z-index: 24;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 #minimap.hidden { display: none; }
@@ -254,22 +246,37 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 4px 6px 4px 10px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--border);
-  font-size: 11px;
-  color: var(--text-dim);
+  padding: 6px 8px;
 }
 
-.minimap-head span {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
+.minimap-modes {
+  display: flex;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
 }
+
+.minimap-modes button {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 4px;
+}
+
+.minimap-modes button.active {
+  background: var(--panel);
+  color: var(--accent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.minimap-modes button.hidden { display: none; }
 
 #minimap-toggle {
-  flex-shrink: 0;
   border: none;
   background: transparent;
   color: var(--text-dim);
@@ -278,17 +285,32 @@ button {
   width: 22px;
   height: 20px;
   border-radius: 4px;
+  flex-shrink: 0;
 }
 
 #minimap-toggle:hover { background: var(--panel-alt); color: var(--text); }
 
-#minimap-view {
-  height: 170px;
+#minimap-canvas {
+  display: block;
+  width: calc(100% - 16px);
+  height: 150px;
+  margin: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
   cursor: crosshair;
 }
 
-#minimap.collapsed #minimap-view { display: none; }
-#minimap.collapsed .minimap-head { border-bottom: none; }
+#minimap-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+  padding: 5px 10px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#minimap.collapsed #minimap-canvas,
+#minimap.collapsed #minimap-hint { display: none; }
 
 /* ------------------------------------------------------------- viewport */
 

@@ -127,6 +127,17 @@
 
     <!-- ============================================ painel de vistas ===== -->
     <aside id="views-panel">
+      <div id="minimap" class="hidden">
+        <div class="minimap-head">
+          <div class="minimap-modes">
+            <button data-mode="plan" class="active">Planta</button>
+            <button data-mode="long" class="hidden">Longitudinal</button>
+          </div>
+          <button id="minimap-toggle" title="Recolher/expandir">–</button>
+        </div>
+        <canvas id="minimap-canvas"></canvas>
+        <div id="minimap-hint">Clique para abrir um corte</div>
+      </div>
       <div class="panel-header">Vistas</div>
       <div class="panel-body">
         <div id="views-empty">
@@ -183,14 +194,6 @@
 
       <div id="measure-badge" class="hidden"></div>
 
-      <div id="minimap" class="hidden">
-        <div class="minimap-head">
-          <span>Planta — clique para abrir um corte</span>
-          <button id="minimap-toggle" title="Recolher/expandir">–</button>
-        </div>
-        <div id="minimap-view"></div>
-      </div>
-
       <div id="view2d-bar" class="hidden">
         <span class="view2d-tag">2D</span>
         <span id="view2d-title"></span>
@@ -246,7 +249,8 @@
     "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.152.0/examples/jsm/",
     "three/examples/jsm/utils/BufferGeometryUtils": "https://cdn.jsdelivr.net/npm/three@0.152.0/examples/jsm/utils/BufferGeometryUtils.js",
     "web-ifc": "https://cdn.jsdelivr.net/npm/web-ifc@0.0.57/web-ifc-api.js",
-    "web-ifc-three/IFCLoader": "https://cdn.jsdelivr.net/npm/web-ifc-three@0.0.126/IFCLoader.js"
+    "web-ifc-three/IFCLoader": "https://cdn.jsdelivr.net/npm/web-ifc-three@0.0.126/IFCLoader.js",
+    "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.5.21/build/index.module.js"
   }
 }
 </script>

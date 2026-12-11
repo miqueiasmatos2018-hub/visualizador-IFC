@@ -5,7 +5,10 @@ import {
   IFCOPENINGELEMENT,
   IFCGEOGRAPHICELEMENT,
   IFCGEOGRAPHICELEMENTTYPE,
+  IFCSPACE,
+  IFCRELDEFINESBYPROPERTIES,
 } from "web-ifc";
+import { MeshBVH, acceleratedRaycast } from "three-mesh-bvh";
 
 // Categorias que ficam ocultas por padrão ao carregar um modelo (elementos
 // de família do Revit que normalmente atrapalham a visualização): Piso,
@@ -177,6 +180,8 @@ resizeRenderer();
 
 function animate() {
   requestAnimationFrame(animate);
+  // a mini planta é desenhada (só quando muda) antes do quadro principal
+  if (orthoCameraReady && minimapDirty) renderMinimapToCanvas();
   if (orthoCameraReady && view2D) {
     scene.background = paperColor;
     renderer.render(scene, orthoCamera);
@@ -185,7 +190,6 @@ function animate() {
     controls.update();
     renderer.render(scene, camera);
   }
-  if (orthoCameraReady) renderMinimap();
 }
 animate();
 
@@ -199,6 +203,22 @@ let wasmReady = ifcManager.setWasmPath("wasm/").catch((err) => {
   console.error("Falha ao carregar o WASM do web-ifc:", err);
   showToast("Não foi possível carregar o mecanismo IFC (verifique a pasta wasm/).");
 });
+
+// Modelos grandes: não gerar geometria de IfcSpace/IfcOpeningElement
+// (nunca são mostrados) e trazer as coordenadas para perto da origem
+// (modelos georreferenciados perdem precisão em float32).
+ifcManager.parser.setupOptionalCategories({ [IFCSPACE]: false, [IFCOPENINGELEMENT]: false });
+ifcManager.applyWebIfcConfig({ COORDINATE_TO_ORIGIN: true });
+
+// libera a interface entre lotes de trabalho pesado (evita "página não
+// responde" com obras grandes)
+const yieldUI = () => new Promise((r) => setTimeout(r, 0));
+
+function setProgress(label, fraction) {
+  progressOverlay.classList.remove("hidden");
+  progressLabel.textContent = label + (fraction != null ? " " + Math.round(fraction * 100) + "%" : "");
+  if (fraction != null) progressFill.style.width = Math.round(fraction * 100) + "%";
+}
 
 ifcManager.setOnProgress((event) => {
   const pct = event.total ? Math.round((event.loaded / event.total) * 100) : null;
@@ -220,41 +240,47 @@ let allElementIds = new Set();
 async function loadIfcFile(file) {
   try {
     await wasmReady;
-    progressOverlay.classList.remove("hidden");
-    progressFill.style.width = "5%";
-    progressLabel.textContent = "Lendo arquivo…";
+    setProgress("Lendo arquivo…", 0.03);
 
     const buffer = await file.arrayBuffer();
     clearModel();
+    await yieldUI();
 
     const model = await ifcLoader.parse(buffer);
     scene.add(model);
-
-    // web-ifc-three já entrega a geometria com Y como eixo vertical
-    // (equivalente à convenção do three.js), então nenhuma rotação extra
-    // é necessária aqui.
     model.updateMatrixWorld(true);
 
     currentModel = model;
     currentModelID = model.modelID;
-    allElementIds = collectGeometryIds(model);
 
+    // índice espacial (BVH) só na malha principal: o hover/clique deixa de
+    // testar todos os triângulos a cada movimento do mouse
+    setProgress("Preparando seleção…", null);
+    await yieldUI();
+    try {
+      model.geometry.boundsTree = new MeshBVH(model.geometry);
+      model.raycast = acceleratedRaycast;
+    } catch (e) {
+      console.warn("BVH indisponível; seleção sem aceleração.", e);
+    }
+
+    allElementIds = collectGeometryIds(model);
     modelBox = new THREE.Box3().setFromObject(model);
+
+    await scanModelData();
     await applyDefaultCategoryFilters();
 
-    // eixo da obra pelo que fica visível (sem topografia, piso, vazios),
-    // pra um terreno mais largo que a ponte não inverter o eixo
-    const structBox = new THREE.Box3();
-    getElementBoxes().forEach((b, id) => { if (!hiddenIds.has(id)) structBox.union(b); });
-    const axisSize = (structBox.isEmpty() ? modelBox : structBox).getSize(new THREE.Vector3());
-    bridgeAxis = axisSize.x >= axisSize.z ? "x" : "z";
-
-    await applyFaceColorCoding();
+    applyFaceColorCoding();
+    // direção da obra (Transição 01 → última transição, ou geometria),
+    // antes da mini planta ser montada (ela é agendada, não imediata)
+    computeBridgeDirection();
     fitCameraToBox(modelBox);
 
     fileNameEl.textContent = file.name;
     dropHint.classList.add("hidden");
 
+    setProgress("Montando árvore do modelo…", null);
+    await yieldUI();
     await buildTree();
   } catch (err) {
     console.error(err);
@@ -265,12 +291,91 @@ async function loadIfcFile(file) {
   }
 }
 
+// Lê, numa única passada direto do web-ifc, o Nome de cada elemento e os
+// campos do bloco "Texto" (NOME, CODIGO, FACE, TRAMO, TRANSICAO, APOIO...).
+// Os Psets são lidos uma vez cada (o Revit compartilha Psets entre
+// elementos) e só os de nome "Texto" têm as propriedades resolvidas — bem
+// mais leve que pedir os Psets elemento por elemento.
+async function scanModelData() {
+  elementInfo = new Map();
+  const api = ifcManager.ifcAPI;
+  const mid = currentModelID;
+  const ids = Array.from(allElementIds);
+  const BATCH = 2500;
+
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    let name = "";
+    try {
+      const line = api.GetLine(mid, id, false);
+      name = (line && line.Name && line.Name.value) || "";
+    } catch (e) { /* ignora */ }
+    elementInfo.set(id, {
+      name,
+      family: normalizePhrase(name.split(":")[0] || ""),
+      isDano: matchesRtDanoFamily(name),
+      fields: {},
+      nome: null,
+      codigo: null,
+    });
+    if (i % BATCH === 0) {
+      setProgress("Lendo elementos…", (i / ids.length) * 0.4);
+      await yieldUI();
+    }
+  }
+
+  let rels = null;
+  try { rels = api.GetLineIDsWithType(mid, IFCRELDEFINESBYPROPERTIES); } catch (e) { rels = null; }
+  const total = rels ? rels.size() : 0;
+  const psetCache = new Map();
+  for (let i = 0; i < total; i++) {
+    let rel = null;
+    try { rel = api.GetLine(mid, rels.get(i), false); } catch (e) { rel = null; }
+    const psetId = rel && rel.RelatingPropertyDefinition && rel.RelatingPropertyDefinition.value;
+    if (psetId) {
+      let fields = psetCache.get(psetId);
+      if (fields === undefined) {
+        fields = null;
+        try {
+          const pset = api.GetLine(mid, psetId, false);
+          if (pset && pset.Name && normalizeForMatch(pset.Name.value) === "texto" && Array.isArray(pset.HasProperties)) {
+            fields = {};
+            for (const ref of pset.HasProperties) {
+              const prop = api.GetLine(mid, ref.value, false);
+              const key = normalizeForMatch((prop && prop.Name && prop.Name.value) || "");
+              if (!key) continue;
+              const val = prop.NominalValue ? prop.NominalValue.value : (prop.Value ? prop.Value.value : null);
+              fields[key] = val === null || val === undefined ? null : String(val);
+            }
+          }
+        } catch (e) { fields = null; }
+        psetCache.set(psetId, fields);
+      }
+      if (fields) {
+        for (const obj of rel.RelatedObjects || []) {
+          const info = elementInfo.get(obj && obj.value);
+          if (info) Object.assign(info.fields, fields);
+        }
+      }
+    }
+    if (i % BATCH === 0) {
+      setProgress("Lendo propriedades…", 0.4 + (i / Math.max(total, 1)) * 0.6);
+      await yieldUI();
+    }
+  }
+
+  elementInfo.forEach((info) => {
+    info.nome = info.fields.nome || null;
+    info.codigo = info.fields.codigo || null;
+  });
+}
+
 // Nomes de família/categoria do Revit cujos elementos ficam ocultos por
 // padrão. O Revit costuma gravar o Nome do elemento no IFC como
 // "Família:Tipo:ID" (ex.: "Sólido topográfico:Generic - 1000mm:1770586"),
 // então comparamos o primeiro trecho (antes dos ":") com esta lista,
 // ignorando acentos/maiúsculas.
-const DEFAULT_HIDDEN_NAME_PREFIXES = ["piso", "telhado", "vazio"];
+const DEFAULT_HIDDEN_NAME_PREFIXES = ["piso", "telhado"];
 const TOPOGRAPHY_NAME_PREFIX = "solido topografico";
 
 function normalizeForMatch(str) {
@@ -290,6 +395,13 @@ function matchesDefaultHiddenName(name) {
   );
 }
 
+// Famílias de vazio (ex.: "Vazio:...", "VAZ_ALA:VAZ_ALA:5037378") nunca
+// aparecem — nem no 3D, nem nas vistas, nem pelo "Restaurar".
+function matchesVazioName(name) {
+  const first = normalizeForMatch(name).split(":")[0].replace(/[\s_\-]+/g, " ").trim();
+  return /^vaz(io)?( |$)/.test(first);
+}
+
 function matchesTopographyName(name) {
   const firstSegment = normalizeForMatch(name).split(":")[0].trim();
   if (!firstSegment) return false;
@@ -302,6 +414,7 @@ function matchesTopographyName(name) {
 // categorias ocultas por padrão.
 let topoIds = new Set();
 let topoVisible = false;
+let vazioIds = new Set();
 
 // Oculta por padrão os elementos das categorias do Revit "Piso", "Telhado"
 // e "Vazio" (e também a Topografia, que some a propriedade `topoVisible`
@@ -319,63 +432,44 @@ let topoVisible = false;
 //    e para famílias genéricas de "Piso"/"Telhado"/"Vazio").
 async function applyDefaultCategoryFilters() {
   if (currentModelID === null) return;
-  let changed = false;
   topoIds = new Set();
+  vazioIds = new Set();
   topoVisible = false;
 
+  const idsOfType = async (type) => {
+    try { return (await ifcManager.getAllItemsOfType(currentModelID, type, false)) || []; } catch (e) { return []; }
+  };
   for (const type of DEFAULT_HIDDEN_TYPES) {
-    let ids = [];
-    try {
-      ids = (await ifcManager.getAllItemsOfType(currentModelID, type, false)) || [];
-    } catch (e) {
-      ids = [];
-    }
-    for (const id of ids) {
-      if (allElementIds.has(id) && !hiddenIds.has(id)) {
-        hiddenIds.add(id);
-        changed = true;
-      }
+    for (const id of await idsOfType(type)) {
+      if (!allElementIds.has(id)) continue;
+      hiddenIds.add(id);
+      if (type === IFCOPENINGELEMENT) vazioIds.add(id);
     }
   }
-
   for (const type of TOPOGRAPHY_TYPES) {
-    let ids = [];
-    try {
-      ids = (await ifcManager.getAllItemsOfType(currentModelID, type, false)) || [];
-    } catch (e) {
-      ids = [];
-    }
-    for (const id of ids) {
+    for (const id of await idsOfType(type)) {
       if (!allElementIds.has(id)) continue;
       topoIds.add(id);
-      if (!hiddenIds.has(id)) {
-        hiddenIds.add(id);
-        changed = true;
-      }
+      hiddenIds.add(id);
     }
   }
 
-  for (const id of allElementIds) {
-    if (hiddenIds.has(id)) continue;
-    let name = "";
-    try {
-      const props = await ifcManager.getItemProperties(currentModelID, id, false);
-      name = ifcValueToString(props && props.Name) || "";
-    } catch (e) {
-      name = "";
-    }
-    if (matchesDefaultHiddenName(name)) {
+  // nomes já lidos em scanModelData (sem uma consulta ao IFC por elemento)
+  elementInfo.forEach((info, id) => {
+    const name = info.name || "";
+    if (matchesVazioName(name)) {
+      vazioIds.add(id);
       hiddenIds.add(id);
-      changed = true;
     } else if (matchesTopographyName(name)) {
       topoIds.add(id);
       hiddenIds.add(id);
-      changed = true;
+    } else if (matchesDefaultHiddenName(name)) {
+      hiddenIds.add(id);
     }
-  }
+  });
 
   updateTopoToggleUI();
-  if (changed) rebuildVisibilityFilter();
+  rebuildVisibilityFilter();
 }
 
 // Liga/desliga a visibilidade da topografia (Sólido Topográfico),
@@ -411,18 +505,6 @@ function matchesRtDanoFamily(name) {
 const DANO_VISIBLE_GROUPS = new Set(["cotas", "resultados da analise", "texto"]);
 const OTHER_VISIBLE_GROUPS = new Set(["pset_quantitytakeoff", "cotas", "texto"]);
 
-function findFaceValue(psets) {
-  for (const pset of psets || []) {
-    for (const p of (pset && pset.HasProperties) || []) {
-      if (!p || typeof p !== "object") continue;
-      const key = ifcValueToString(p.Name);
-      if (key && normalizeForMatch(key) === "face") {
-        return ifcValueToString("NominalValue" in p ? p.NominalValue : p.Value);
-      }
-    }
-  }
-  return null;
-}
 
 // Extrai a letra do FACE a partir do próprio Nome do elemento (ex.:
 // "RT_DANO_FACE:RT_DANO_FACE_C_DANO_RETANGULAR:5055903" → "C"), pra
@@ -463,36 +545,7 @@ function stripFieldWord(fieldKey, value) {
   return { key: stripped, display: displayValue || value.trim() };
 }
 
-function extractViewGroupFields(psets) {
-  const found = {};
-  for (const pset of psets || []) {
-    const psetName = normalizeForMatch(ifcValueToString(pset && pset.Name) || "");
-    if (psetName !== "texto") continue;
-    for (const p of (pset && pset.HasProperties) || []) {
-      if (!p || typeof p !== "object") continue;
-      const keyNorm = normalizeForMatch(ifcValueToString(p.Name) || "");
-      const fieldDef = VIEW_GROUP_FIELDS.find((f) => f.key === keyNorm);
-      if (!fieldDef) continue;
-      const rawValue = ifcValueToString("NominalValue" in p ? p.NominalValue : p.Value);
-      const trimmed = (rawValue || "").toString().trim();
-      if (!trimmed || normalizeForMatch(trimmed) === "null") continue;
-      found[fieldDef.key] = { label: fieldDef.label, value: trimmed };
-    }
-  }
-  return found;
-}
 
-function findTextoField(psets, fieldNorm) {
-  for (const pset of psets || []) {
-    if (normalizeForMatch(ifcValueToString(pset && pset.Name) || "") !== "texto") continue;
-    for (const p of (pset && pset.HasProperties) || []) {
-      if (!p || typeof p !== "object") continue;
-      if (normalizeForMatch(ifcValueToString(p.Name) || "") !== fieldNorm) continue;
-      return ifcValueToString("NominalValue" in p ? p.NominalValue : p.Value);
-    }
-  }
-  return null;
-}
 
 // Informações por elemento usadas pelas vistas 2D e pela mini planta:
 // família (1º trecho do Nome, normalizado), NOME e CODIGO do bloco Texto.
@@ -525,44 +578,18 @@ function isPistaDanoName(nome) {
 // vez, (1) a cor por FACE dos elementos de Dano e (2) os campos
 // Tramo/Transição/Apoio usados nos botões de vista — evita duas
 // varreduras completas do modelo.
-async function applyFaceColorCoding() {
+function applyFaceColorCoding() {
   faceColorAssignments = new Map();
   viewGroups = new Map();
-  elementInfo = new Map();
   if (currentModelID === null) return;
 
-  for (const id of allElementIds) {
-    let name = "";
-    try {
-      const props = await ifcManager.getItemProperties(currentModelID, id, false);
-      name = ifcValueToString(props && props.Name) || "";
-    } catch (e) {
-      continue;
-    }
-
-    const isDano = matchesRtDanoFamily(name);
-
-    let psets = null;
-    try {
-      psets = await ifcManager.getPropertySets(currentModelID, id, true);
-    } catch (e) {
-      psets = null;
-    }
-
-    elementInfo.set(id, {
-      family: normalizePhrase(name.split(":")[0] || ""),
-      name,
-      nome: findTextoField(psets, "nome"),
-      codigo: findTextoField(psets, "codigo"),
-      isDano,
-    });
-
-    if (isDano) {
-      let letter = (findFaceValue(psets) || "").toString().trim().toUpperCase();
+  elementInfo.forEach((info, id) => {
+    if (info.isDano) {
+      let letter = (info.fields.face || "").toString().trim().toUpperCase();
       if (!FACE_COLOR_MATERIALS[letter]) {
         // propriedade "FACE" ausente/vazia ou com valor inesperado — tenta
         // extrair a letra diretamente do Nome do elemento.
-        letter = extractFaceLetterFromName(name) || "";
+        letter = extractFaceLetterFromName(info.name) || "";
       }
       if (FACE_COLOR_MATERIALS[letter]) {
         if (!faceColorAssignments.has(letter)) faceColorAssignments.set(letter, new Set());
@@ -570,20 +597,21 @@ async function applyFaceColorCoding() {
       }
     }
 
-    const groupFields = extractViewGroupFields(psets);
-    Object.keys(groupFields).forEach((fieldKey) => {
-      const { label, value } = groupFields[fieldKey];
+    VIEW_GROUP_FIELDS.forEach(({ key: fieldKey, label }) => {
+      const raw = info.fields[fieldKey];
+      const value = (raw || "").toString().trim();
+      if (!value || normalizeForMatch(value) === "null") return;
       const { key: normValue, display } = stripFieldWord(fieldKey, value);
       if (!viewGroups.has(fieldKey)) viewGroups.set(fieldKey, new Map());
       const valueMap = viewGroups.get(fieldKey);
       if (!valueMap.has(normValue)) valueMap.set(normValue, { label, value: display, ids: new Set() });
       valueMap.get(normValue).ids.add(id);
     });
-  }
+  });
 
   updateFaceColorSubsets();
   buildViewButtonsUI();
-  rebuildMinimap();
+  invalidateMinimapPlan();
 }
 
 // Recria os subsets de cor por letra do FACE considerando apenas os ids
@@ -749,19 +777,125 @@ function computeBoxForIds(model, idSet) {
 const LAYER_2D = 1;
 const LAYER_MINI = 2;
 
-// Eixo horizontal predominante do modelo ("x" ou "z", em coordenadas do
-// three.js), calculado ao carregar. O web-ifc converte IFC→three como
-// (X, Z, −Y), então o sentido "crescente" da obra é +X do IFC (three +x)
-// ou +Y do IFC (three −z).
-let bridgeAxis = "x";
+// Direção da obra (horizontal, em coordenadas do three.js), calculada ao
+// carregar: da Transição 01 para a última transição — ou, sem transições,
+// pela direção principal da geometria. Obras giradas na planta ficam
+// sempre na horizontal nas vistas, com a Transição 01 à esquerda.
+let bridgeDir = new THREE.Vector3(1, 0, 0);
+// faixa da obra visível ao longo do eixo (para "EST." e afastamentos)
+let bridgeRangeA = null;
 
 function bridgeDirection() {
-  return bridgeAxis === "x" ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, -1);
+  return bridgeDir.clone();
 }
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 // lado direito de quem anda no sentido crescente da obra
 function bridgeRightSide() {
   return new THREE.Vector3().crossVectors(bridgeDirection(), WORLD_UP).normalize();
+}
+
+
+// Limites de um conjunto de pontos no referencial de uma vista (direita,
+// cima, profundidade) — enquadra certo mesmo com a obra girada na planta.
+function makeExtents() {
+  return { rMin: Infinity, rMax: -Infinity, uMin: Infinity, uMax: -Infinity, fMin: Infinity, fMax: -Infinity };
+}
+function expandExtents(ext, v, right, up, forward) {
+  const r = v.dot(right), u = v.dot(up), f = v.dot(forward);
+  if (r < ext.rMin) ext.rMin = r;
+  if (r > ext.rMax) ext.rMax = r;
+  if (u < ext.uMin) ext.uMin = u;
+  if (u > ext.uMax) ext.uMax = u;
+  if (f < ext.fMin) ext.fMin = f;
+  if (f > ext.fMax) ext.fMax = f;
+}
+function extentsEmpty(ext) {
+  return !ext || !isFinite(ext.rMin);
+}
+function viewRight(forward, up) {
+  return new THREE.Vector3().crossVectors(forward, up).normalize();
+}
+function boxToExtents(box, forward, up) {
+  const ext = makeExtents();
+  const right = viewRight(forward, up);
+  const v = new THREE.Vector3();
+  for (let i = 0; i < 8; i++) {
+    v.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
+    expandExtents(ext, v, right, up, forward);
+  }
+  return ext;
+}
+
+// faixa [min, max] dos vértices de um conjunto de elementos ao longo de dir
+function rangeAlongIds(ids, dir) {
+  const posAttr = currentModel.geometry.getAttribute("position");
+  const idArr = currentModel.geometry.getAttribute("expressID").array;
+  const mw = currentModel.matrixWorld;
+  const v = new THREE.Vector3();
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < posAttr.count; i++) {
+    if (!ids.has(idArr[i])) continue;
+    const d = v.fromBufferAttribute(posAttr, i).applyMatrix4(mw).dot(dir);
+    if (d < lo) lo = d;
+    if (d > hi) hi = d;
+  }
+  return isFinite(lo) ? [lo, hi] : null;
+}
+
+function boxRangeAlong(box, dir) {
+  const c = box.getCenter(new THREE.Vector3()).dot(dir);
+  const h = box.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+  const r = Math.abs(h.x * dir.x) + Math.abs(h.y * dir.y) + Math.abs(h.z * dir.z);
+  return [c - r, c + r];
+}
+
+function computeBridgeDirection() {
+  const center = (entry) => { const b = groupBox(entry); return b ? b.getCenter(new THREE.Vector3()) : null; };
+  const sortedGroup = (key) => {
+    const m = viewGroups.get(key);
+    return m ? Array.from(m.values()).sort((a, b) => naturalCompare(a.value, b.value)) : [];
+  };
+  const trans = sortedGroup("transicao");
+  let dir = null;
+  if (trans.length >= 2) {
+    const a = center(trans[0]), b = center(trans[trans.length - 1]);
+    if (a && b) { dir = b.sub(a); dir.y = 0; if (dir.length() < 0.5) dir = null; }
+  }
+  if (!dir) {
+    // direção principal (PCA) dos vértices visíveis, no plano horizontal
+    const posAttr = currentModel.geometry.getAttribute("position");
+    const idArr = currentModel.geometry.getAttribute("expressID").array;
+    const mw = currentModel.matrixWorld;
+    const v = new THREE.Vector3();
+    const step = Math.max(1, Math.floor(posAttr.count / 200000));
+    let n = 0, mx = 0, mz = 0, sxx = 0, szz = 0, sxz = 0;
+    for (let i = 0; i < posAttr.count; i += step) {
+      if (hiddenIds.has(idArr[i])) continue;
+      v.fromBufferAttribute(posAttr, i).applyMatrix4(mw);
+      n++;
+      const dx = v.x - mx, dz = v.z - mz;
+      mx += dx / n; mz += dz / n;
+      sxx += dx * (v.x - mx); szz += dz * (v.z - mz); sxz += dx * (v.z - mz);
+    }
+    const ang = 0.5 * Math.atan2(2 * sxz, sxx - szz);
+    dir = new THREE.Vector3(Math.cos(ang), 0, Math.sin(ang));
+    // sentido: Transição 01 (ou Apoio 01) à esquerda; sem eles, +X do IFC
+    const ref = trans[0] || sortedGroup("apoio")[0];
+    const c0 = ref ? center(ref) : null;
+    if (c0) {
+      if (c0.dot(dir) > new THREE.Vector3(mx, 0, mz).dot(dir)) dir.negate();
+    } else if (dir.x < -1e-6 || (Math.abs(dir.x) <= 1e-6 && dir.z > 0)) {
+      dir.negate();
+    }
+  }
+  dir.normalize();
+  // alinhamento exato quando a obra já está praticamente nos eixos
+  const snap = (val) => (Math.abs(val) < Math.sin(0.3 * Math.PI / 180) ? 0 : val);
+  dir.set(snap(dir.x), 0, snap(dir.z)).normalize();
+  bridgeDir = dir;
+  const visibleIds = new Set();
+  allElementIds.forEach((id) => { if (!hiddenIds.has(id)) visibleIds.add(id); });
+  bridgeRangeA = rangeAlongIds(visibleIds, dir);
 }
 
 const orthoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100000);
@@ -774,7 +908,6 @@ let orthoHalfHeight = 10;
 // view2D: null no modo 3D; no modo 2D guarda a definição da vista atual
 let view2D = null;
 let drawingRoot = null;
-let miniRoot = null;
 let miniMarker = null;
 let miniDef = null;
 const paperColor = new THREE.Color(0xffffff);
@@ -788,22 +921,24 @@ function drawingPalette() {
 }
 paperColor.setHex(drawingPalette().paper);
 
-// Posiciona uma câmera ortográfica enquadrando a caixa, olhando na direção
-// `forward` com `up` para cima na tela. Devolve a meia-altura do frustum.
-function placeOrthoCamera(cam, box, forward, up, aspect, margin) {
-  const size = box.getSize(new THREE.Vector3());
-  const center = box.getCenter(new THREE.Vector3());
-  const right = new THREE.Vector3().crossVectors(forward, up).normalize();
-  const width = Math.abs(size.x * right.x) + Math.abs(size.y * right.y) + Math.abs(size.z * right.z);
-  const height = Math.abs(size.x * up.x) + Math.abs(size.y * up.y) + Math.abs(size.z * up.z);
+// Posiciona uma câmera ortográfica enquadrando os limites `ext` (no
+// referencial da vista), olhando na direção `forward` com `up` para cima.
+// Devolve a meia-altura do frustum.
+function placeOrthoCamera(cam, ext, forward, up, aspect, margin) {
+  const right = viewRight(forward, up);
+  const width = ext.rMax - ext.rMin;
+  const height = ext.uMax - ext.uMin;
+  const depth = ext.fMax - ext.fMin;
   const halfH = Math.max(height / 2, width / 2 / aspect, 0.5) * margin;
-
-  const diag = Math.max(size.length(), 1);
-  const span = (modelBox ? modelBox.getSize(new THREE.Vector3()).length() : diag) + diag;
+  const center = new THREE.Vector3()
+    .addScaledVector(right, (ext.rMin + ext.rMax) / 2)
+    .addScaledVector(up, (ext.uMin + ext.uMax) / 2)
+    .addScaledVector(forward, (ext.fMin + ext.fMax) / 2);
+  const back = depth / 2 + Math.max(width, height, depth, 1) + 10;
   cam.up.copy(up);
-  cam.position.copy(center).addScaledVector(forward, -span);
+  cam.position.copy(center).addScaledVector(forward, -back);
   cam.near = 0.1;
-  cam.far = span * 3;
+  cam.far = back * 2 + depth;
   cam.zoom = 1;
   cam.lookAt(center);
   cam.left = -halfH * aspect;
@@ -822,23 +957,19 @@ function updateOrthoFrustum() {
   orthoCamera.top = orthoHalfHeight;
   orthoCamera.bottom = -orthoHalfHeight;
   orthoCamera.updateProjectionMatrix();
-  if (miniDef) fitMiniCamera();
+  updateMinimapFrame();
 }
 
-function fitOrthoToBox(box, forward, up, margin = 1.08) {
-  if (!box || box.isEmpty()) return;
+function fitOrthoToExtents(ext, forward, up, margin = 1.08) {
+  if (extentsEmpty(ext)) return;
   const W = viewport.clientWidth || 1;
   const H = viewport.clientHeight || 1;
-  // área livre do desenho: abaixo da barra da vista, acima da dica de
-  // navegação e à esquerda da mini planta (quando ela está aberta)
-  const left = 12, top = 58, bottom = H - 36;
-  let right = W - 12;
-  if (!minimapEl.classList.contains("hidden") && !minimapEl.classList.contains("collapsed")) {
-    right = W - (minimapEl.offsetWidth + 24);
-  }
+  // área livre do desenho: abaixo da barra da vista e acima da dica de
+  // navegação
+  const left = 12, top = 58, bottom = H - 36, right = W - 12;
   const regionW = Math.max(right - left, 120);
   const regionH = Math.max(bottom - top, 120);
-  const halfRegion = placeOrthoCamera(orthoCamera, box, forward, up, regionW / regionH, margin);
+  const halfRegion = placeOrthoCamera(orthoCamera, ext, forward, up, regionW / regionH, margin);
   orthoHalfHeight = halfRegion * H / regionH;
   const worldPerPx = (2 * orthoHalfHeight) / H;
   const rightVec = new THREE.Vector3().crossVectors(forward, up).normalize();
@@ -847,6 +978,7 @@ function fitOrthoToBox(box, forward, up, margin = 1.08) {
   orthoCamera.position.addScaledVector(rightVec, -dx * worldPerPx).addScaledVector(up, dy * worldPerPx);
   updateOrthoFrustum();
   orthoCamera.updateMatrixWorld();
+  updateMinimapFrame();
 }
 
 function screenToWorld2D(clientX, clientY) {
@@ -873,6 +1005,7 @@ window.addEventListener("pointermove", (e) => {
   orthoCamera.position.add(a.sub(b));
   orthoCamera.updateMatrixWorld();
   pan2DLast = { x: e.clientX, y: e.clientY };
+  updateMinimapFrame();
 });
 window.addEventListener("pointerup", () => { pan2DLast = null; });
 canvas.addEventListener("contextmenu", (e) => { if (view2D) e.preventDefault(); });
@@ -886,6 +1019,7 @@ canvas.addEventListener("wheel", (e) => {
   const after = screenToWorld2D(e.clientX, e.clientY);
   orthoCamera.position.add(before.sub(after));
   orthoCamera.updateMatrixWorld();
+  updateMinimapFrame();
 }, { passive: false });
 
 // ids desenhados: os visíveis (respeita ocultar/isolar), menos os
@@ -963,13 +1097,11 @@ function isVigaId(id) {
 
 // longarina = mais comprida no sentido da obra do que na transversal
 function isLongitudinal(id) {
-  const b = getElementBoxes().get(id);
-  if (!b) return false;
-  const size = b.getSize(new THREE.Vector3());
-  const A = bridgeDirection(), R = bridgeRightSide();
-  const extA = Math.abs(size.x * A.x) + Math.abs(size.z * A.z);
-  const extR = Math.abs(size.x * R.x) + Math.abs(size.z * R.z);
-  return extA >= extR;
+  const ids = new Set([id]);
+  const a = rangeAlongIds(ids, bridgeDirection());
+  const r = rangeAlongIds(ids, bridgeRightSide());
+  if (!a || !r) return false;
+  return a[1] - a[0] >= r[1] - r[0];
 }
 
 // danos encostados numa caixa (ex.: na face de um apoio) — entram na
@@ -1014,7 +1146,13 @@ function disposeObject(root) {
   if (!root) return;
   scene.remove(root);
   root.traverse((o) => {
-    if (o.geometry) o.geometry.dispose();
+    if (o.geometry) {
+      // os desenhos reaproveitam o buffer de posições do modelo: tira o
+      // atributo antes de descartar, senão o buffer do próprio modelo 3D
+      // seria apagado da placa de vídeo junto
+      if (o.geometry.userData.sharedPosition) o.geometry.deleteAttribute("position");
+      o.geometry.dispose();
+    }
     if (o.material) o.material.dispose();
   });
 }
@@ -1029,7 +1167,7 @@ function disposeDrawing() {
 // comuns, faixa superior/inferior na planta, danos por letra de FACE),
 // cada uma com seu preenchimento + arestas. Nos cortes, preenche a seção
 // cortada (stencil) e desenha o contorno dela.
-function buildDrawing(def, layer, { ignoreIsolation = false } = {}) {
+function buildDrawing(def, layer, { ignoreIsolation = false, edgeAngle = 25 } = {}) {
   const pal = drawingPalette();
   const geom = currentModel.geometry;
   const posAttr = geom.getAttribute("position");
@@ -1064,23 +1202,59 @@ function buildDrawing(def, layer, { ignoreIsolation = false } = {}) {
     });
   }
 
-  const buckets = new Map();
-  const allIdx = [];
-  const push = (key, a, b, c) => {
-    let arr = buckets.get(key);
-    if (!arr) { arr = []; buckets.set(key, arr); }
-    arr.push(a, b, c);
+  // categoria de cada elemento (calculada uma vez por id)
+  const catKeys = [];
+  const catIndexOf = new Map();
+  const catOfId = new Map();
+  const catFor = (id) => {
+    let c = catOfId.get(id);
+    if (c !== undefined) return c;
+    let key = null;
+    if (visible.has(id)) {
+      const letter = faceOf.get(id);
+      if (letter) key = "dano-" + letter;
+      else if (upperIds) key = upperIds.has(id) ? "upper" : "lower";
+      else key = "base";
+    }
+    if (key === null) c = -1;
+    else {
+      c = catIndexOf.get(key);
+      if (c === undefined) { c = catKeys.length; catKeys.push(key); catIndexOf.set(key, c); }
+    }
+    catOfId.set(id, c);
+    return c;
   };
+
+  // duas passadas com arrays tipados (conta, depois preenche): bem menos
+  // memória que arrays comuns em obras com milhões de triângulos
+  const idArr = idAttr.array;
+  const triCat = new Int16Array(triCount);
+  const counts = [];
+  let visibleTris = 0;
   for (let t = 0; t < triCount; t++) {
-    const a = vIndex(t * 3), b = vIndex(t * 3 + 1), c = vIndex(t * 3 + 2);
-    const id = idAttr.getX(a);
-    if (!visible.has(id)) continue;
-    allIdx.push(a, b, c);
-    const letter = faceOf.get(id);
-    if (letter) push("dano-" + letter, a, b, c);
-    else if (upperIds) push(upperIds.has(id) ? "upper" : "lower", a, b, c);
-    else push("base", a, b, c);
+    const c = catFor(idArr[vIndex(t * 3)]);
+    triCat[t] = c;
+    if (c < 0) continue;
+    counts[c] = (counts[c] || 0) + 1;
+    visibleTris++;
   }
+  const bucketArrays = catKeys.map((_, c) => new Uint32Array((counts[c] || 0) * 3));
+  const fill = catKeys.map(() => 0);
+  const wantAll = def.kind === "section";
+  const allIdx = wantAll ? new Uint32Array(visibleTris * 3) : null;
+  let allFill = 0;
+  for (let t = 0; t < triCount; t++) {
+    const c = triCat[t];
+    if (c < 0) continue;
+    const a = vIndex(t * 3), b = vIndex(t * 3 + 1), d = vIndex(t * 3 + 2);
+    const arr = bucketArrays[c];
+    let f = fill[c];
+    arr[f] = a; arr[f + 1] = b; arr[f + 2] = d;
+    fill[c] = f + 3;
+    if (allIdx) { allIdx[allFill] = a; allIdx[allFill + 1] = b; allIdx[allFill + 2] = d; allFill += 3; }
+  }
+  const buckets = new Map();
+  catKeys.forEach((key, c) => buckets.set(key, bucketArrays[c]));
 
   const root = new THREE.Group();
   const modelSpace = new THREE.Group();
@@ -1091,7 +1265,8 @@ function buildDrawing(def, layer, { ignoreIsolation = false } = {}) {
   const makeGeom = (indices) => {
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", posAttr);
-    g.setIndex(indices);
+    g.setIndex(new THREE.BufferAttribute(indices, 1));
+    g.userData.sharedPosition = true;
     return g;
   };
   const addFillAndEdges = (indices, fillMat, edgeColor, opts = {}) => {
@@ -1100,7 +1275,7 @@ function buildDrawing(def, layer, { ignoreIsolation = false } = {}) {
     mesh.renderOrder = opts.fillOrder || 3;
     modelSpace.add(mesh);
     const lines = new THREE.LineSegments(
-      new THREE.EdgesGeometry(g, 25),
+      new THREE.EdgesGeometry(g, edgeAngle),
       new THREE.LineBasicMaterial({ color: edgeColor, clippingPlanes: planes })
     );
     lines.renderOrder = opts.edgeOrder || 4;
@@ -1128,8 +1303,9 @@ function buildDrawing(def, layer, { ignoreIsolation = false } = {}) {
     }
   });
 
-  const contentBox = new THREE.Box3();
-  if (def.kind === "section" && allIdx.length) {
+  const vRight = viewRight(def.forward, def.up);
+  const ext = makeExtents();
+  if (def.kind === "section" && allIdx && allIdx.length) {
     const cutPlane = planes[0];
     const allGeom = makeGeom(allIdx);
     const stencilBase = {
@@ -1160,7 +1336,7 @@ function buildDrawing(def, layer, { ignoreIsolation = false } = {}) {
       for (let j = 0; j < 3; j++) {
         p[j].fromBufferAttribute(posAttr, allIdx[k + j]).applyMatrix4(mw);
         d[j] = cutPlane.distanceToPoint(p[j]);
-        if (!planes.some((pl) => pl.distanceToPoint(p[j]) < -1e-6)) contentBox.expandByPoint(p[j]);
+        if (!planes.some((pl) => pl.distanceToPoint(p[j]) < -1e-6)) expandExtents(ext, p[j], vRight, def.up, def.forward);
       }
       const pts = [];
       for (let j = 0; j < 3; j++) {
@@ -1173,7 +1349,8 @@ function buildDrawing(def, layer, { ignoreIsolation = false } = {}) {
       }
       if (pts.length >= 2) {
         if (farPlanes.some((pl) => pl.distanceToPoint(pts[0]) < 0 && pl.distanceToPoint(pts[1]) < 0)) continue;
-        contentBox.expandByPoint(pts[0]).expandByPoint(pts[1]);
+        expandExtents(ext, pts[0], vRight, def.up, def.forward);
+        expandExtents(ext, pts[1], vRight, def.up, def.forward);
         segs.push(pts[0].add(towardCamera), pts[1].add(towardCamera));
       }
     }
@@ -1203,21 +1380,24 @@ function buildDrawing(def, layer, { ignoreIsolation = false } = {}) {
     cap.onAfterRender = (r) => r.clearStencil();
     root.add(cap);
   } else {
-    const boxes = getElementBoxes();
-    visible.forEach((id) => { const b = boxes.get(id); if (b) contentBox.union(b); });
+    const v = new THREE.Vector3();
+    for (let i = 0; i < posAttr.count; i++) {
+      if (!visible.has(idArr[i])) continue;
+      expandExtents(ext, v.fromBufferAttribute(posAttr, i).applyMatrix4(mw), vRight, def.up, def.forward);
+    }
   }
 
   root.traverse((o) => o.layers.set(layer));
-  return { root, contentBox: contentBox.isEmpty() ? (modelBox ? modelBox.clone() : null) : contentBox };
+  return { root, ext: extentsEmpty(ext) && modelBox ? boxToExtents(modelBox, def.forward, def.up) : ext };
 }
 
 function rebuild2DView() {
   disposeDrawing();
   if (!view2D || !currentModel) return;
-  const { root, contentBox } = buildDrawing(view2D, LAYER_2D);
+  const { root, ext } = buildDrawing(view2D, LAYER_2D);
   scene.add(root);
   drawingRoot = root;
-  view2D.contentBox = contentBox;
+  view2D.ext = ext;
 }
 
 const view2DBar = document.getElementById("view2d-bar");
@@ -1243,8 +1423,8 @@ function apoioCutOffset(box, forward) {
       if (nc < c - 0.5) gap = Math.min(gap, c - nc);
     });
   });
-  if (!isFinite(gap) && modelBox) {
-    const lo = Math.min(modelBox.min.dot(forward), modelBox.max.dot(forward));
+  if (!isFinite(gap) && bridgeRangeA) {
+    const lo = forward.dot(bridgeDirection()) > 0 ? bridgeRangeA[0] : -bridgeRangeA[1];
     gap = c - lo;
   }
   if (!isFinite(gap)) gap = 15;
@@ -1294,10 +1474,11 @@ function buildViewDefinition(spec, flipped) {
       : true;
     if (flipped) fromRight = !fromRight;
     const forward = fromRight ? R.clone().negate() : R.clone();
-    const along = (pt) => pt.dot(forward);
-    let lo = Math.min(along(box.min), along(box.max));
-    const hi = Math.max(along(box.min), along(box.max));
-    danoBoxesNear(box, 0.6).forEach((b) => { lo = Math.min(lo, along(b.min), along(b.max)); });
+    const rg = rangeAlongIds(spec.ids, forward);
+    if (!rg) return null;
+    let lo = rg[0];
+    const hi = rg[1];
+    danoBoxesNear(box, 0.6).forEach((b) => { lo = Math.min(lo, boxRangeAlong(b, forward)[0]); });
     return {
       kind: "section", axis: "long", title: "CORTE LONGITUDINAL — " + spec.label,
       forward, up: WORLD_UP.clone(), planes: makePlanes(forward, lo - 0.3, hi + eps),
@@ -1322,7 +1503,6 @@ function buildViewDefinition(spec, flipped) {
   }
   if (flipped) lookBackward = !lookBackward;
   const forward = lookBackward ? A.clone().negate() : A.clone();
-  const along = (pt) => pt.dot(forward);
 
   let cutAt, farAt;
   if (spec.mode === "station") {
@@ -1330,13 +1510,15 @@ function buildViewDefinition(spec, flipped) {
     cutAt = s;
     farAt = s + 2.0;
   } else {
-    let lo = Math.min(along(box.min), along(box.max));
-    const hi = Math.max(along(box.min), along(box.max));
+    const rg = rangeAlongIds(spec.ids, forward);
+    if (!rg) return null;
+    let lo = rg[0];
+    const hi = rg[1];
     if (spec.mode === "tramo") {
       cutAt = (lo + hi) / 2;
       farAt = hi + eps;
     } else {
-      danoBoxesNear(box, 0.6).forEach((b) => { lo = Math.min(lo, along(b.min), along(b.max)); });
+      danoBoxesNear(box, 0.6).forEach((b) => { lo = Math.min(lo, boxRangeAlong(b, forward)[0]); });
       const offset = spec.mode === "apoio" ? apoioCutOffset(box, forward) : 0.3;
       cutAt = lo - offset;
       farAt = hi + eps;
@@ -1370,7 +1552,7 @@ function enter2DView(spec, { flipped = false } = {}) {
   if (selectedID !== null) highlightSelection(selectedID);
 
   rebuild2DView();
-  if (view2D.contentBox) fitOrthoToBox(view2D.contentBox, def.forward, def.up);
+  if (!extentsEmpty(view2D.ext)) fitOrthoToExtents(view2D.ext, def.forward, def.up);
 
   view2DTitle.textContent = def.title;
   const hasDir = def.kind === "section";
@@ -1382,7 +1564,7 @@ function enter2DView(spec, { flipped = false } = {}) {
   view2DBar.classList.remove("hidden");
   if (hintTextEl) hintTextEl.textContent = "Arrastar: mover · Roda: zoom · Clique: propriedades";
   markActiveViewButton();
-  updateMinimapMarker();
+  syncMinimapToView();
 }
 
 function exit2DView() {
@@ -1396,7 +1578,7 @@ function exit2DView() {
   if (hintTextEl) hintTextEl.textContent = HINT_3D;
   updateGridColor();
   markActiveViewButton();
-  updateMinimapMarker();
+  syncMinimapToView();
 }
 
 // Redesenha mantendo o enquadramento (visibilidade/tema mudaram)
@@ -1408,7 +1590,7 @@ function refresh2DView() {
 function onThemeChanged2D() {
   paperColor.setHex(drawingPalette().paper);
   refresh2DView();
-  rebuildMinimap();
+  invalidateMinimapPlan();
 }
 
 view2DExit.addEventListener("click", exit2DView);
@@ -1418,7 +1600,7 @@ view2DFlip.addEventListener("click", () => {
 
 function fit2DToBox(box) {
   if (!view2D || !box) return;
-  fitOrthoToBox(box, view2D.forward, view2D.up, 1.6);
+  fitOrthoToExtents(boxToExtents(box, view2D.forward, view2D.up), view2D.forward, view2D.up, 1.6);
 }
 
 function markActiveViewButton() {
@@ -1429,81 +1611,152 @@ function markActiveViewButton() {
 }
 
 /* --------------------------------------------------------- mini planta */
+// Fica no topo do painel de Vistas. É desenhada pelo mesmo renderizador
+// da cena (num canto do canvas principal, antes do quadro normal) e
+// copiada para o canvas próprio — assim a geometria não é carregada duas
+// vezes na placa de vídeo. Só redesenha quando algo muda.
 const minimapEl = document.getElementById("minimap");
-const minimapView = document.getElementById("minimap-view");
+const minimapCanvas = document.getElementById("minimap-canvas");
+const minimapCtx = minimapCanvas.getContext("2d");
 const minimapToggle = document.getElementById("minimap-toggle");
-const minimapHead = minimapEl.querySelector(".minimap-head span");
-const MINIMAP_HINT = minimapHead.textContent;
+const minimapHint = document.getElementById("minimap-hint");
+const minimapModeBtns = Array.from(minimapEl.querySelectorAll(".minimap-modes button"));
+const minimapLongBtn = minimapModeBtns.find((b) => b.dataset.mode === "long");
+const MINIMAP_HINT_PLAN = "Clique para abrir um corte";
+const MINIMAP_HINT_LONG = "Clique num tramo para dar zoom";
+
+let minimapMode = "plan";      // "plan" | "long"
+let minimapLongAvailable = false;
+let minimapDirty = false;
+let miniPlanCache = null;      // { root, def } da planta (reaproveitada)
+let miniLongRoot = null;
+let miniFrame = null;
+let minimapTimer = null;
+
+function setMinimapHint(text) {
+  minimapHint.textContent = text || (minimapMode === "long" ? MINIMAP_HINT_LONG : MINIMAP_HINT_PLAN);
+}
 
 function fitMiniCamera() {
-  if (!miniDef || !miniDef.contentBox) return;
-  const w = minimapView.clientWidth || 300;
-  const h = minimapView.clientHeight || 170;
-  placeOrthoCamera(miniCamera, miniDef.contentBox, miniDef.forward, miniDef.up, w / h, 1.08);
+  if (!miniDef || extentsEmpty(miniDef.ext)) return;
+  const w = minimapCanvas.clientWidth || 250;
+  const h = minimapCanvas.clientHeight || 150;
+  placeOrthoCamera(miniCamera, miniDef.ext, miniDef.forward, miniDef.up, w / h, 1.08);
+  minimapDirty = true;
+}
+
+// a planta muda quando a visibilidade ou o tema mudam
+function invalidateMinimapPlan() {
+  if (miniPlanCache) {
+    disposeObject(miniPlanCache.root);
+    miniPlanCache = null;
+  }
+  scheduleMinimap();
+}
+
+// junta várias chamadas seguidas (ocultar, restaurar, carregar...) numa só
+function scheduleMinimap() {
+  clearTimeout(minimapTimer);
+  minimapTimer = setTimeout(rebuildMinimap, 30);
 }
 
 function rebuildMinimap() {
-  disposeObject(miniRoot);
-  miniRoot = null;
+  clearTimeout(minimapTimer);
+  if (miniPlanCache) scene.remove(miniPlanCache.root);
+  disposeObject(miniLongRoot);
+  miniLongRoot = null;
   if (!currentModel) {
+    if (miniPlanCache) { disposeObject(miniPlanCache.root); miniPlanCache = null; }
     miniDef = null;
     minimapEl.classList.add("hidden");
     updateMinimapMarker();
+    updateMinimapFrame();
     return;
   }
   minimapEl.classList.remove("hidden");
-  miniDef = buildViewDefinition({ kind: "plan", variant: "planta" }, false);
-  const { root, contentBox } = buildDrawing(miniDef, LAYER_MINI, { ignoreIsolation: true });
-  miniRoot = root;
-  scene.add(root);
-  miniDef.contentBox = contentBox;
+
+  if (minimapMode === "long" && minimapLongAvailable && view2D) {
+    const { root, ext } = buildDrawing(view2D, LAYER_MINI, { edgeAngle: 35 });
+    miniLongRoot = root;
+    scene.add(root);
+    miniDef = { kind: view2D.kind, forward: view2D.forward, up: view2D.up, ext };
+  } else {
+    if (!miniPlanCache) {
+      const def = buildViewDefinition({ kind: "plan", variant: "planta" }, false);
+      const { root, ext } = buildDrawing(def, LAYER_MINI, { ignoreIsolation: true, edgeAngle: 35 });
+      def.ext = ext;
+      miniPlanCache = { root, def };
+    }
+    scene.add(miniPlanCache.root);
+    miniDef = miniPlanCache.def;
+  }
+  minimapModeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === (miniLongRoot ? "long" : "plan")));
+  setMinimapHint();
   fitMiniCamera();
   updateMinimapMarker();
+  updateMinimapFrame();
 }
 
-// Marca de corte na mini planta: a linha do corte aberto + setas no sentido
-// em que se está olhando (como a marca de corte do Revit).
+function setMinimapMode(mode) {
+  const next = mode === "long" && minimapLongAvailable ? "long" : "plan";
+  if (next === minimapMode && (next === "plan" || miniLongRoot)) return;
+  minimapMode = next;
+  rebuildMinimap();
+}
+
+minimapModeBtns.forEach((b) => b.addEventListener("click", () => setMinimapMode(b.dataset.mode)));
+
+// Na planta: marca do corte aberto (linha + setas no sentido da vista).
 function updateMinimapMarker() {
   disposeObject(miniMarker);
   miniMarker = null;
-  if (!view2D || !view2D.marker || !miniDef || !miniDef.contentBox) return;
+  minimapDirty = true;
+  if (miniLongRoot || !view2D || !view2D.marker || !miniDef || extentsEmpty(miniDef.ext)) return;
   const { axis, value, forward } = view2D.marker;
-  const A = bridgeDirection(), R = bridgeRightSide();
-  const box = miniDef.contentBox;
-  const size = box.getSize(new THREE.Vector3());
-  const center = box.getCenter(new THREE.Vector3());
-  const lineDir = axis === "A" ? R : A;     // a linha corre na direção perpendicular ao corte
-  const normalDir = axis === "A" ? A : R;
-  const extent = Math.abs(size.x * lineDir.x) + Math.abs(size.z * lineDir.z);
-  const len = extent * 1.12;
-  const thick = Math.max(size.length() * 0.006, 0.05);
-  const y = box.max.y + 1;
+  const ext = miniDef.ext;
+  // referencial da planta: direita = sentido da obra (A), cima = lado
+  // esquerdo (−R), profundidade = para baixo
+  const right = viewRight(miniDef.forward, miniDef.up);
+  const up = miniDef.up;
+  const toWorld = (r, u) => new THREE.Vector3()
+    .addScaledVector(right, r).addScaledVector(up, u).addScaledVector(miniDef.forward, ext.fMin - 1);
+  let p0, p1, lineDir;
+  if (axis === "A") {
+    const padU = (ext.uMax - ext.uMin) * 0.06;
+    p0 = toWorld(value, ext.uMin - padU);
+    p1 = toWorld(value, ext.uMax + padU);
+  } else {
+    const padR = (ext.rMax - ext.rMin) * 0.04;
+    p0 = toWorld(ext.rMin - padR, -value);
+    p1 = toWorld(ext.rMax + padR, -value);
+  }
+  lineDir = p1.clone().sub(p0);
+  const len = lineDir.length();
+  lineDir.normalize();
+  const span = Math.max(ext.rMax - ext.rMin, ext.uMax - ext.uMin, 1);
+  const thick = Math.max(span * 0.006, 0.05);
+  const base = p0.clone().add(p1).multiplyScalar(0.5);
 
-  const base = center.clone();
-  base.addScaledVector(normalDir, value - center.dot(normalDir));
-  base.y = y;
-
-  const mat = new THREE.MeshBasicMaterial({ color: drawingPalette().marker, depthTest: false, side: THREE.DoubleSide });
+  const color = drawingPalette().marker;
   const group = new THREE.Group();
-  const bar = new THREE.Mesh(new THREE.PlaneGeometry(len, thick), mat);
-  bar.rotation.x = -Math.PI / 2;
   const holder = new THREE.Group();
+  const bar = new THREE.Mesh(new THREE.PlaneGeometry(len, thick), new THREE.MeshBasicMaterial({ color, depthTest: false, side: THREE.DoubleSide }));
+  bar.rotation.x = -Math.PI / 2;
   holder.add(bar);
   holder.rotation.y = Math.atan2(-lineDir.z, lineDir.x);
   holder.position.copy(base);
   group.add(holder);
 
-  // setas nas duas pontas apontando para onde se olha
   const arrowSize = thick * 4;
   const fwd = new THREE.Vector3(forward.x, 0, forward.z).normalize();
   const side = new THREE.Vector3().crossVectors(fwd, WORLD_UP).normalize();
-  [-1, 1].forEach((sgn) => {
-    const at = base.clone().addScaledVector(lineDir, sgn * len / 2);
-    const tip = at.clone().addScaledVector(fwd, arrowSize * 1.6);
-    const l = at.clone().addScaledVector(side, arrowSize);
-    const r = at.clone().addScaledVector(side, -arrowSize);
-    const g = new THREE.BufferGeometry().setFromPoints([tip, l, r]);
-    group.add(new THREE.Mesh(g, mat.clone()));
+  [p0, p1].forEach((at) => {
+    const g = new THREE.BufferGeometry().setFromPoints([
+      at.clone().addScaledVector(fwd, arrowSize * 1.6),
+      at.clone().addScaledVector(side, arrowSize),
+      at.clone().addScaledVector(side, -arrowSize),
+    ]);
+    group.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color, depthTest: false, side: THREE.DoubleSide })));
   });
 
   group.traverse((o) => { o.layers.set(LAYER_MINI); o.renderOrder = 50; });
@@ -1511,48 +1764,88 @@ function updateMinimapMarker() {
   miniMarker = group;
 }
 
-function renderMinimap() {
-  if (!miniRoot || minimapEl.classList.contains("hidden") || minimapEl.classList.contains("collapsed")) return;
-  const cr = canvas.getBoundingClientRect();
-  const r = minimapView.getBoundingClientRect();
-  const x = r.left - cr.left;
-  const y = cr.bottom - r.bottom;
-  if (r.width <= 0 || r.height <= 0) return;
+// No modo longitudinal: retângulo da área que está aparecendo na vista
+// principal (acompanha pan/zoom).
+function updateMinimapFrame() {
+  disposeObject(miniFrame);
+  miniFrame = null;
+  minimapDirty = true;
+  if (!miniLongRoot || !view2D) return;
+  orthoCamera.updateMatrixWorld();
+  const pts = [[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]].map(([x, y]) => new THREE.Vector3(x, y, 0).unproject(orthoCamera));
+  const line = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({ color: drawingPalette().marker, depthTest: false })
+  );
+  line.layers.set(LAYER_MINI);
+  line.renderOrder = 60;
+  scene.add(line);
+  miniFrame = line;
+}
+
+function renderMinimapToCanvas() {
+  minimapDirty = false;
+  if (!miniDef || minimapEl.classList.contains("hidden") || minimapEl.classList.contains("collapsed")) return;
+  const cssW = minimapCanvas.clientWidth;
+  const cssH = minimapCanvas.clientHeight;
+  if (!cssW || !cssH) return;
+  const size = renderer.getSize(new THREE.Vector2());
+  if (cssW > size.x || cssH > size.y) { minimapDirty = true; return; }
+  const dpr = renderer.getPixelRatio();
+  const pw = Math.round(cssW * dpr);
+  const ph = Math.round(cssH * dpr);
+  if (minimapCanvas.width !== pw || minimapCanvas.height !== ph) {
+    minimapCanvas.width = pw;
+    minimapCanvas.height = ph;
+  }
   const prevBg = scene.background;
   scene.background = paperColor;
   renderer.setScissorTest(true);
-  renderer.setViewport(x, y, r.width, r.height);
-  renderer.setScissor(x, y, r.width, r.height);
+  renderer.setViewport(0, 0, cssW, cssH);
+  renderer.setScissor(0, 0, cssW, cssH);
   renderer.render(scene, miniCamera);
+  minimapCtx.clearRect(0, 0, pw, ph);
+  minimapCtx.drawImage(renderer.domElement, 0, renderer.domElement.height - ph, pw, ph, 0, 0, pw, ph);
   renderer.setScissorTest(false);
-  renderer.setViewport(0, 0, cr.width, cr.height);
+  renderer.setViewport(0, 0, size.x, size.y);
   scene.background = prevBg;
 }
 
-// Descobre o que está sob o cursor na mini planta e qual corte abrir:
-// transição > apoio > viga (longarina → longitudinal, transversina →
-// transversal) > corte transversal naquela posição do tabuleiro.
-let groupSpecById = new Map();
-function minimapTarget(clientX, clientY) {
-  if (!currentModel || !miniDef) return null;
-  const r = minimapView.getBoundingClientRect();
+new ResizeObserver(() => { if (miniDef) fitMiniCamera(); }).observe(minimapCanvas);
+
+function minimapNDC(clientX, clientY) {
+  const r = minimapCanvas.getBoundingClientRect();
   pointerNDC.x = ((clientX - r.left) / r.width) * 2 - 1;
   pointerNDC.y = -((clientY - r.top) / r.height) * 2 + 1;
-  raycaster.setFromCamera(pointerNDC, miniCamera);
-  const hits = raycaster.intersectObject(currentModel, false);
+  return pointerNDC;
+}
+
+// Modo planta: o que está sob o cursor e qual corte abrir — transição >
+// apoio > viga (longarina → longitudinal, transversina → transversal) >
+// corte transversal naquela posição do tabuleiro.
+let groupSpecById = new Map();
+function minimapPlanTarget(clientX, clientY) {
+  if (!currentModel || !miniDef || miniLongRoot) return null;
+  // elementos finos (vigas) viram 1–2 px na mini planta: além do ponto
+  // exato, testa alguns pixels em volta procurando transição/apoio/viga
+  const offsets = [[0, 0], [3, 0], [-3, 0], [0, 3], [0, -3], [6, 0], [-6, 0], [0, 6], [0, -6]];
   let first = null;
   let best = null;
-  for (const hit of hits) {
-    if (hit.faceIndex === undefined) continue;
-    const id = ifcManager.getExpressId(currentModel.geometry, hit.faceIndex);
-    if (hiddenIds.has(id) || miniDef.excludeIds.has(id)) continue;
-    if (!first) first = hit.point;
-    const g = groupSpecById.get(id);
-    let rank = 9;
-    if (g) rank = g.mode === "transicao" ? 0 : 1;
-    else if (isVigaId(id)) rank = 2;
-    if (rank < 9 && (!best || rank < best.rank)) best = { id, rank };
-    if (best && best.rank === 0) break;
+  for (let o = 0; o < offsets.length; o++) {
+    raycaster.setFromCamera(minimapNDC(clientX + offsets[o][0], clientY + offsets[o][1]), miniCamera);
+    const hits = raycaster.intersectObject(currentModel, false);
+    for (const hit of hits) {
+      if (hit.faceIndex === undefined) continue;
+      const id = ifcManager.getExpressId(currentModel.geometry, hit.faceIndex);
+      if (hiddenIds.has(id) || (miniDef.excludeIds && miniDef.excludeIds.has(id))) continue;
+      if (o === 0 && !first) first = hit.point;
+      const g = groupSpecById.get(id);
+      let rank = 9;
+      if (g) rank = g.mode === "transicao" ? 0 : 1;
+      else if (isVigaId(id)) rank = 2;
+      if (rank < 9 && (!best || rank < best.rank)) best = { id, rank };
+    }
+    if (best && o === 0) break;  // o ponto exato já acertou algo útil
   }
   if (best && best.rank <= 1) return groupSpecById.get(best.id);
   if (best && best.rank === 2) {
@@ -1564,34 +1857,100 @@ function minimapTarget(clientX, clientY) {
   if (first) {
     const A = bridgeDirection();
     const s = first.dot(A);
-    const start = modelBox ? Math.min(modelBox.min.dot(A), modelBox.max.dot(A)) : 0;
+    const start = bridgeRangeA ? bridgeRangeA[0] : 0;
     return { key: "station", kind: "section", mode: "station", station: s, label: "EST. " + (s - start).toFixed(2).replace(".", ",") + " m" };
   }
   return null;
 }
 
-minimapView.addEventListener("click", (e) => {
-  const spec = minimapTarget(e.clientX, e.clientY);
+// Modo longitudinal: qual tramo está sob o cursor (pela posição ao longo
+// do eixo da obra). Devolve { label, lo, hi } no eixo do three.js.
+function minimapTramoAt(clientX, clientY) {
+  if (!miniLongRoot || !view2D) return null;
+  miniCamera.updateMatrixWorld();
+  const p = minimapNDC(clientX, clientY).clone();
+  const A = bridgeDirection();
+  const c = new THREE.Vector3(p.x, p.y, 0).unproject(miniCamera).dot(A);
+  const tramos = viewGroups.get("tramo");
+  let best = null;
+  if (tramos) {
+    tramos.forEach((entry) => {
+      if (!entry._rangeA) entry._rangeA = rangeAlongIds(entry.ids, A);
+      if (!entry._rangeA) return;
+      const [lo, hi] = entry._rangeA;
+      const inside = c >= lo && c <= hi;
+      const dist = inside ? 0 : Math.min(Math.abs(c - lo), Math.abs(c - hi));
+      const len = hi - lo;
+      if (!best || dist < best.dist || (dist === best.dist && len < best.len)) {
+        best = { dist, len, lo, hi, label: (entry.label + " " + entry.value).toUpperCase() };
+      }
+    });
+  }
+  if (best && best.dist < Math.max(best.len * 0.5, 1)) return best;
+  // sem tramos no modelo: aproxima um trecho em volta do clique
+  const ext = view2D.ext;
+  if (extentsEmpty(ext)) return null;
+  const half = (ext.rMax - ext.rMin) * 0.15;
+  return { lo: c - half, hi: c + half, label: "TRECHO" };
+}
+
+// lo/hi estão no eixo da obra (A); nas vistas longitudinais o eixo A é a
+// horizontal da tela, no sentido + ou − conforme o lado de onde se olha
+function zoomMainToTramo(t) {
+  if (!view2D || extentsEmpty(view2D.ext)) return;
+  const ext = { ...view2D.ext };
+  const pad = (t.hi - t.lo) * 0.03;
+  const sgn = bridgeDirection().dot(viewRight(view2D.forward, view2D.up)) >= 0 ? 1 : -1;
+  const a = (t.lo - pad) * sgn, b = (t.hi + pad) * sgn;
+  ext.rMin = Math.min(a, b);
+  ext.rMax = Math.max(a, b);
+  fitOrthoToExtents(ext, view2D.forward, view2D.up, 1.04);
+  setMinimapHint("Zoom: " + t.label);
+}
+
+minimapCanvas.addEventListener("click", (e) => {
+  if (miniLongRoot) {
+    const t = minimapTramoAt(e.clientX, e.clientY);
+    if (t) zoomMainToTramo(t);
+    return;
+  }
+  const spec = minimapPlanTarget(e.clientX, e.clientY);
   if (spec) enter2DView(spec);
 });
 
 let miniHoverPending = false;
-minimapView.addEventListener("pointermove", (e) => {
+minimapCanvas.addEventListener("pointermove", (e) => {
   if (miniHoverPending) return;
   miniHoverPending = true;
   requestAnimationFrame(() => {
     miniHoverPending = false;
-    const spec = minimapTarget(e.clientX, e.clientY);
-    if (!spec) { minimapHead.textContent = MINIMAP_HINT; return; }
-    minimapHead.textContent = "Abrir: " + (spec.axis === "long" ? "corte longitudinal — " : "corte — ") + spec.label;
+    if (miniLongRoot) {
+      const t = minimapTramoAt(e.clientX, e.clientY);
+      setMinimapHint(t ? "Zoom: " + t.label : null);
+      return;
+    }
+    const spec = minimapPlanTarget(e.clientX, e.clientY);
+    setMinimapHint(spec ? "Abrir: " + (spec.axis === "long" ? "corte longitudinal — " : "corte — ") + spec.label : null);
   });
 });
-minimapView.addEventListener("pointerleave", () => { minimapHead.textContent = MINIMAP_HINT; });
+minimapCanvas.addEventListener("pointerleave", () => setMinimapHint());
 
 minimapToggle.addEventListener("click", () => {
   const collapsed = minimapEl.classList.toggle("collapsed");
   minimapToggle.textContent = collapsed ? "+" : "–";
+  minimapDirty = true;
 });
+
+// chamado ao entrar/sair de uma vista 2D: em cortes longitudinais e
+// laterais a mini planta oferece (e já abre) o modo longitudinal
+function syncMinimapToView() {
+  const longKind = !!view2D && ((view2D.kind === "section" && view2D.axis === "long") || view2D.kind === "side");
+  minimapLongAvailable = longKind;
+  minimapLongBtn.classList.toggle("hidden", !longKind);
+  if (longKind) minimapLongBtn.textContent = view2D.kind === "side" ? "Lateral" : "Longitudinal";
+  minimapMode = longKind ? "long" : "plan";
+  rebuildMinimap();
+}
 
 function naturalCompare(a, b) {
   return a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" });
@@ -1838,7 +2197,7 @@ async function setExplodeActive(active) {
     groups.forEach((g, idx) => {
       const mesh = ifcManager.createSubset({
         modelID: currentModelID,
-        ids: g.ids,
+        ids: g.ids.filter((id) => !vazioIds.has(id)),
         removePrevious: true,
         customID: "explode-" + g.id,
         scene,
@@ -2337,6 +2696,7 @@ propHideBtn.addEventListener("click", () => {
 
 toolReset.addEventListener("click", () => {
   hiddenIds.clear();
+  vazioIds.forEach((id) => hiddenIds.add(id));
   isolatedId = null;
   topoVisible = true;
   updateTopoToggleUI();
@@ -2352,7 +2712,7 @@ function rebuildVisibilityFilter() {
     updateTreeSelectableStates();
     updateFaceColorSubsets();
     refresh2DView();
-    rebuildMinimap();
+    invalidateMinimapPlan();
     return;
   }
 
@@ -2374,7 +2734,7 @@ function rebuildVisibilityFilter() {
   updateTreeSelectableStates();
   updateFaceColorSubsets();
   refresh2DView();
-  rebuildMinimap();
+  invalidateMinimapPlan();
 }
 
 // Atualiza o estado (des)habilitado de cada folha da árvore do modelo para
@@ -2399,12 +2759,23 @@ const TYPE_LABELS = {
   IFCSPACE: "Espaço",
 };
 
+// A árvore é montada sob demanda: os filhos de cada nó só viram DOM quando
+// o nó é aberto (obras grandes têm dezenas de milhares de elementos).
+let treeNodeParent = new Map();
+let treeDetailsById = new Map();
+
 async function buildTree() {
   treeRoot.innerHTML = "";
+  treeNodeParent = new Map();
+  treeDetailsById = new Map();
   if (currentModelID === null) return;
   const structure = await ifcManager.getSpatialStructure(currentModelID, false);
-  const rootEl = renderTreeNode(structure, true);
-  treeRoot.appendChild(rootEl);
+  const index = (node, parent) => {
+    if (parent) treeNodeParent.set(node.expressID, parent);
+    (node.children || []).forEach((c) => index(c, node));
+  };
+  index(structure, null);
+  treeRoot.appendChild(renderTreeNode(structure, true));
 }
 
 function renderTreeNode(node, isRoot = false) {
@@ -2412,7 +2783,6 @@ function renderTreeNode(node, isRoot = false) {
 
   if (hasChildren) {
     const details = document.createElement("details");
-    if (isRoot) details.open = true;
     details.dataset.expressId = String(node.expressID);
 
     const summary = document.createElement("summary");
@@ -2430,32 +2800,45 @@ function renderTreeNode(node, isRoot = false) {
       e.preventDefault();
       selectElement(node.expressID, { focus: true });
     });
-
     details.appendChild(summary);
 
     const list = document.createElement("ul");
-    node.children.forEach((child) => {
-      const li = document.createElement("li");
-      li.appendChild(renderTreeNode(child));
-      list.appendChild(li);
-    });
     details.appendChild(list);
+    let rendered = false;
+    details._renderChildren = () => {
+      if (rendered) return;
+      rendered = true;
+      const frag = document.createDocumentFragment();
+      node.children.forEach((child) => {
+        const li = document.createElement("li");
+        li.appendChild(renderTreeNode(child));
+        frag.appendChild(li);
+      });
+      list.appendChild(frag);
+    };
+    treeDetailsById.set(node.expressID, details);
 
-    // busca o nome real (lazy) quando o nó é expandido
-    let nameLoaded = isRoot;
-    details.addEventListener("toggle", async () => {
-      if (details.open && !nameLoaded) {
-        nameLoaded = true;
-        try {
-          const props = await ifcManager.getItemProperties(currentModelID, node.expressID, false);
-          const name = ifcValueToString(props && props.Name);
-          if (name) {
-            summary.querySelector(".tree-label").textContent = name;
-          }
-        } catch (e) { /* ignora */ }
-      }
+    // nome real do nó (projeto, terreno, pavimento...) quando é aberto
+    let nameLoaded = false;
+    const loadName = async () => {
+      if (nameLoaded) return;
+      nameLoaded = true;
+      try {
+        const props = await ifcManager.getItemProperties(currentModelID, node.expressID, false);
+        const name = ifcValueToString(props && props.Name);
+        if (name) summary.querySelector(".tree-label").textContent = name;
+      } catch (e) { /* ignora */ }
+    };
+    details.addEventListener("toggle", () => {
+      if (!details.open) return;
+      details._renderChildren();
+      loadName();
     });
-
+    if (isRoot) {
+      details.open = true;
+      details._renderChildren();
+      loadName();
+    }
     return details;
   }
 
@@ -2463,7 +2846,9 @@ function renderTreeNode(node, isRoot = false) {
   const leaf = document.createElement("div");
   leaf.className = "tree-leaf";
   leaf.dataset.expressId = String(node.expressID);
-  leaf.innerHTML = '<span class="dot"></span><span class="tree-label">Elemento #' + node.expressID + "</span>";
+  const info = elementInfo.get(node.expressID);
+  leaf.innerHTML = '<span class="dot"></span><span class="tree-label"></span>';
+  leaf.querySelector(".tree-label").textContent = (info && info.name) || ("Elemento #" + node.expressID);
   leaf.classList.toggle("tree-leaf-disabled", isElementHidden(node.expressID));
   leaf.addEventListener("click", () => {
     if (isElementHidden(node.expressID)) return;
@@ -2473,19 +2858,29 @@ function renderTreeNode(node, isRoot = false) {
     if (isElementHidden(node.expressID)) return;
     selectElement(node.expressID, { focus: true });
   });
-
-  // busca o nome real de forma assíncrona (não bloqueia a montagem da árvore)
-  ifcManager.getItemProperties(currentModelID, node.expressID, false).then((props) => {
-    const name = ifcValueToString(props && props.Name);
-    if (name) leaf.querySelector(".tree-label").textContent = name;
-  }).catch(() => {});
-
+  if (!info) {
+    ifcManager.getItemProperties(currentModelID, node.expressID, false).then((props) => {
+      const name = ifcValueToString(props && props.Name);
+      if (name) leaf.querySelector(".tree-label").textContent = name;
+    }).catch(() => {});
+  }
   return leaf;
 }
 
 function highlightTreeSelection(id) {
   treeRoot.querySelectorAll(".tree-leaf.selected").forEach((el) => el.classList.remove("selected"));
   if (id === null) return;
+  // garante que o caminho até o elemento já esteja montado na árvore
+  const chain = [];
+  let parent = treeNodeParent.get(id);
+  while (parent) {
+    chain.unshift(parent);
+    parent = treeNodeParent.get(parent.expressID);
+  }
+  chain.forEach((node) => {
+    const d = treeDetailsById.get(node.expressID);
+    if (d) d._renderChildren();
+  });
   const el = treeRoot.querySelector('.tree-leaf[data-express-id="' + id + '"]');
   if (el) {
     el.classList.add("selected");

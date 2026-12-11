@@ -1034,3 +1034,111 @@ input[type="range"] {
   :root { --sidebar-w: 260px; }
   #file-name { max-width: 140px; }
 }
+
+/* ------------------------------------------- legendas e códigos das vistas 2D */
+
+.legend {
+  position: absolute;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 8px 10px;
+  font-size: 11.5px;
+  z-index: 22;
+}
+
+.legend.hidden { display: none; }
+
+.legend-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+}
+
+#legend-faces {
+  left: 12px;
+  bottom: 40px;
+}
+
+.legend-face {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1;
+  padding: 2px 0;
+  font-weight: 600;
+}
+
+.legend-swatch {
+  width: 18px;
+  height: 12px;
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+#legend-danos {
+  right: 12px;
+  bottom: 12px;
+  width: 300px;
+  max-height: 34%;
+  display: flex;
+  flex-direction: column;
+}
+
+#legend-danos.hidden { display: none; }
+
+#legend-danos-list {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.legend-dano {
+  display: grid;
+  grid-template-columns: 42px 1fr;
+  gap: 8px;
+  padding: 3px 0;
+  border-top: 1px solid var(--border);
+}
+
+.legend-dano:first-child { border-top: none; }
+
+.legend-dano-code {
+  font-weight: 700;
+  color: var(--accent);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.legend-empty { color: var(--text-dim); }
+
+#dano-labels {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.dano-label {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translate(-50%, -50%);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--panel);
+  border: 1.5px solid currentColor;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.dano-label span { color: var(--text); }

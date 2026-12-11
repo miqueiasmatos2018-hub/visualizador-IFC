@@ -621,6 +621,7 @@ function applyFaceColorCoding() {
 
   updateFaceColorSubsets();
   buildViewButtonsUI();
+  buildLegends();
   invalidateMinimapPlan();
 }
 
@@ -967,7 +968,7 @@ function updateOrthoFrustum() {
   orthoCamera.top = orthoHalfHeight;
   orthoCamera.bottom = -orthoHalfHeight;
   orthoCamera.updateProjectionMatrix();
-  updateMinimapFrame();
+  onOrthoCameraChanged();
 }
 
 function fitOrthoToExtents(ext, forward, up, margin = 1.08) {
@@ -976,7 +977,8 @@ function fitOrthoToExtents(ext, forward, up, margin = 1.08) {
   const H = viewport.clientHeight || 1;
   // área livre do desenho: abaixo da barra da vista e acima da dica de
   // navegação
-  const left = 12, top = 58, bottom = H - 36, right = W - 12;
+  const left = 12, top = 58, right = W - 12;
+  const bottom = H - Math.max(36, legendsReserve());
   const regionW = Math.max(right - left, 120);
   const regionH = Math.max(bottom - top, 120);
   const halfRegion = placeOrthoCamera(orthoCamera, ext, forward, up, regionW / regionH, margin);
@@ -988,7 +990,7 @@ function fitOrthoToExtents(ext, forward, up, margin = 1.08) {
   orthoCamera.position.addScaledVector(rightVec, -dx * worldPerPx).addScaledVector(up, dy * worldPerPx);
   updateOrthoFrustum();
   orthoCamera.updateMatrixWorld();
-  updateMinimapFrame();
+  onOrthoCameraChanged();
 }
 
 function screenToWorld2D(clientX, clientY) {
@@ -1015,7 +1017,7 @@ window.addEventListener("pointermove", (e) => {
   orthoCamera.position.add(a.sub(b));
   orthoCamera.updateMatrixWorld();
   pan2DLast = { x: e.clientX, y: e.clientY };
-  updateMinimapFrame();
+  onOrthoCameraChanged();
 });
 window.addEventListener("pointerup", () => { pan2DLast = null; });
 canvas.addEventListener("contextmenu", (e) => { if (view2D) e.preventDefault(); });
@@ -1029,7 +1031,7 @@ canvas.addEventListener("wheel", (e) => {
   const after = screenToWorld2D(e.clientX, e.clientY);
   orthoCamera.position.add(before.sub(after));
   orthoCamera.updateMatrixWorld();
-  updateMinimapFrame();
+  onOrthoCameraChanged();
 }, { passive: false });
 
 // ids desenhados: os visíveis (respeita ocultar/isolar), menos os
@@ -1298,7 +1300,7 @@ function buildDrawing(def, layer, { ignoreIsolation = false, edgeAngle = 25 } = 
 
   buckets.forEach((indices, key) => {
     if (key.startsWith("dano-")) {
-      const color = FACE_COLOR_HEX[key.slice(5)];
+      const color = faceDisplayHex(key.slice(5));
       addFillAndEdges(indices, makeHatchMaterial(color, planes), color, { fillOrder: 6, edgeOrder: 7 });
     } else if (key === "upper") {
       const mat = new THREE.MeshBasicMaterial({
@@ -1562,7 +1564,9 @@ function enter2DView(spec, { flipped = false } = {}) {
   if (selectedID !== null) highlightSelection(selectedID);
 
   rebuild2DView();
+  setLegendsVisible(true);
   if (!extentsEmpty(view2D.ext)) fitOrthoToExtents(view2D.ext, def.forward, def.up);
+  computeDanoLabels();
 
   view2DTitle.textContent = def.title;
   const hasDir = def.kind === "section";
@@ -1581,6 +1585,8 @@ function exit2DView() {
   if (!view2D) return;
   view2D = null;
   disposeDrawing();
+  setLegendsVisible(false);
+  clearDanoLabels();
   controls.enabled = true;
   HOVER_MATERIAL.clippingPlanes = null;
   SELECT_MATERIAL.clippingPlanes = null;
@@ -1595,10 +1601,12 @@ function exit2DView() {
 function refresh2DView() {
   if (!view2D) return;
   rebuild2DView();
+  computeDanoLabels();
 }
 
 function onThemeChanged2D() {
   paperColor.setHex(drawingPalette().paper);
+  if (currentModel) buildLegends();
   refresh2DView();
   invalidateMinimapPlan();
 }
@@ -1618,6 +1626,168 @@ function markActiveViewButton() {
   viewsContent.querySelectorAll(".view-btn").forEach((b) => {
     b.classList.toggle("active", !!key && b.dataset.viewKey === key);
   });
+}
+
+
+/* ------------------------------------- legendas e códigos nas vistas 2D */
+const legendFaces = document.getElementById("legend-faces");
+const legendFacesList = document.getElementById("legend-faces-list");
+const legendDanos = document.getElementById("legend-danos");
+const legendDanosList = document.getElementById("legend-danos-list");
+const danoLabelsEl = document.getElementById("dano-labels");
+let danoLabels = [];   // { id, code, pos, el }
+
+function hexCss(hex) {
+  return "#" + hex.toString(16).padStart(6, "0");
+}
+
+// Faces: A a E sempre, F só se existir no modelo; com a cor e a hachura do desenho.
+// Danos: catálogo de todos os danos do modelo — cada CODIGO aparece uma
+// vez com seu NOME (o código sempre corresponde ao mesmo tipo de dano).
+function buildLegends() {
+  legendFacesList.innerHTML = "";
+  // A a E sempre; a FACE F só se existir algum dano com ela no modelo
+  const faceF = faceColorAssignments.has("F") && faceColorAssignments.get("F").size > 0;
+  Object.keys(FACE_COLOR_HEX).filter((l) => l !== "F" || faceF).forEach((letter) => {
+    const row = document.createElement("div");
+    row.className = "legend-face";
+    const sw = document.createElement("span");
+    sw.className = "legend-swatch";
+    const c = hexCss(faceDisplayHex(letter));
+    sw.style.color = c;
+    sw.style.background = "repeating-linear-gradient(90deg, " + c + " 0 1.5px, transparent 1.5px 5px)";
+    row.appendChild(sw);
+    row.appendChild(document.createTextNode("FACE " + letter));
+    legendFacesList.appendChild(row);
+  });
+
+  const catalog = new Map();
+  elementInfo.forEach((info) => {
+    if (!info.isDano) return;
+    const code = (info.codigo || "").toString().trim();
+    if (!code || normalizeForMatch(code) === "null") return;
+    if (!catalog.has(code)) catalog.set(code, (info.nome || "").toString().trim().toUpperCase());
+    else if (!catalog.get(code) && info.nome) catalog.set(code, info.nome.toString().trim().toUpperCase());
+  });
+  legendDanosList.innerHTML = "";
+  const codes = Array.from(catalog.keys()).sort(naturalCompare);
+  if (!codes.length) {
+    const empty = document.createElement("div");
+    empty.className = "legend-empty";
+    empty.textContent = "Nenhum dano cadastrado no modelo.";
+    legendDanosList.appendChild(empty);
+  }
+  codes.forEach((code) => {
+    const row = document.createElement("div");
+    row.className = "legend-dano";
+    const c = document.createElement("span");
+    c.className = "legend-dano-code";
+    c.textContent = code;
+    const n = document.createElement("span");
+    n.textContent = catalog.get(code) || "—";
+    row.appendChild(c);
+    row.appendChild(n);
+    legendDanosList.appendChild(row);
+  });
+}
+
+function setLegendsVisible(visible) {
+  legendFaces.classList.toggle("hidden", !visible);
+  legendDanos.classList.toggle("hidden", !visible);
+}
+
+// espaço que as legendas ocupam embaixo (o desenho é enquadrado acima)
+function legendsReserve() {
+  if (legendFaces.classList.contains("hidden")) return 0;
+  return Math.max(40 + legendFaces.offsetHeight, 12 + legendDanos.offsetHeight) + 10;
+}
+
+function boxOutsidePlane(box, plane) {
+  const v = new THREE.Vector3();
+  for (let i = 0; i < 8; i++) {
+    v.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
+    if (plane.distanceToPoint(v) >= 0) return false;
+  }
+  return true;
+}
+
+// o dano aparece na vista? (raio da câmera até o centro dele: o primeiro
+// elemento atingido, dentro da fatia, precisa ser o próprio dano)
+function danoVisibleInView(id, center) {
+  const ndc = center.clone().project(orthoCamera);
+  raycaster.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), orthoCamera);
+  const planes = view2D.planes || [];
+  let firstDist = null;
+  for (const hit of raycaster.intersectObject(currentModel, false)) {
+    if (hit.faceIndex === undefined) continue;
+    if (planes.length && planes.some((pl) => pl.distanceToPoint(hit.point) < -1e-4)) continue;
+    const hid = ifcManager.getExpressId(currentModel.geometry, hit.faceIndex);
+    if (isElementHidden(hid) || (view2D.excludeIds && view2D.excludeIds.has(hid))) continue;
+    if (firstDist === null) firstDist = hit.distance;
+    if (hit.distance > firstDist + 0.06) return false;
+    if (hid === id) return true;
+  }
+  return false;
+}
+
+// Código de cada dano desenhado no meio dele. Calculado ao montar a vista
+// (a visibilidade só depende da direção da vista); a posição na tela é
+// atualizada a cada pan/zoom, com tamanho fixo em pixels.
+function computeDanoLabels() {
+  danoLabelsEl.innerHTML = "";
+  danoLabels = [];
+  if (!view2D || !currentModel) return;
+  const drawn = drawableIds(view2D.excludeIds, false);
+  const boxes = getElementBoxes();
+  const planes = view2D.planes || [];
+  // na planta o tabuleiro é transparente: tudo que está desenhado aparece
+  const checkOcclusion = !(view2D.kind === "plan" && !view2D.opaque);
+  faceColorAssignments.forEach((set, letter) => set.forEach((id) => {
+    if (!drawn.has(id)) return;
+    const info = elementInfo.get(id);
+    const code = info && info.codigo ? info.codigo.toString().trim() : "";
+    if (!code || normalizeForMatch(code) === "null") return;
+    const b = boxes.get(id);
+    if (!b) return;
+    if (planes.some((pl) => boxOutsidePlane(b, pl))) return;
+    const center = b.getCenter(new THREE.Vector3());
+    if (checkOcclusion && !danoVisibleInView(id, center)) return;
+    const el = document.createElement("div");
+    el.className = "dano-label";
+    el.style.color = hexCss(faceDisplayHex(letter));
+    const span = document.createElement("span");
+    span.textContent = code;
+    el.appendChild(span);
+    danoLabelsEl.appendChild(el);
+    danoLabels.push({ id, code, pos: center, el });
+  }));
+  positionDanoLabels();
+}
+
+function positionDanoLabels() {
+  if (!danoLabels.length) return;
+  orthoCamera.updateMatrixWorld();
+  const w = viewport.clientWidth, h = viewport.clientHeight;
+  const v = new THREE.Vector3();
+  danoLabels.forEach((l) => {
+    v.copy(l.pos).project(orthoCamera);
+    const x = (v.x + 1) / 2 * w;
+    const y = (1 - v.y) / 2 * h;
+    const inside = x > -40 && x < w + 40 && y > -20 && y < h + 20;
+    l.el.style.display = inside ? "" : "none";
+    if (inside) l.el.style.transform = "translate(" + x.toFixed(1) + "px, " + y.toFixed(1) + "px) translate(-50%, -50%)";
+  });
+}
+
+function clearDanoLabels() {
+  danoLabelsEl.innerHTML = "";
+  danoLabels = [];
+}
+
+// tudo que depende da câmera 2D (retângulo da mini planta, códigos)
+function onOrthoCameraChanged() {
+  updateMinimapFrame();
+  positionDanoLabels();
 }
 
 /* --------------------------------------------------------- mini planta */
@@ -2613,6 +2783,12 @@ const FACE_COLOR_HEX = {
   E: 0x111111, // preto
   F: 0xfb8c00, // laranja
 };
+// cor usada nas vistas 2D, na legenda e nos códigos: no tema escuro a
+// FACE E (preta) vira cinza claro, senão some no fundo escuro
+function faceDisplayHex(letter) {
+  const dark = document.documentElement.getAttribute("data-theme") === "dark";
+  return dark && letter === "E" ? 0xcfcfcf : FACE_COLOR_HEX[letter];
+}
 const FACE_COLOR_MATERIALS = {};
 Object.keys(FACE_COLOR_HEX).forEach((letter) => {
   FACE_COLOR_MATERIALS[letter] = new THREE.MeshBasicMaterial({

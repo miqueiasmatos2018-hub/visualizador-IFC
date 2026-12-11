@@ -95,6 +95,7 @@ function applyTheme(theme) {
   iconMoon.classList.toggle("hidden", theme !== "dark");
   try { localStorage.setItem("ifc-viewer-theme", theme); } catch (e) { /* ignora */ }
   updateGridColor();
+  if (orthoCameraReady && view2D) refresh2DView();
 }
 
 function initTheme() {
@@ -116,6 +117,9 @@ btnTheme.addEventListener("click", () => {
    Cena three.js
    ===================================================================== */
 const scene = new THREE.Scene();
+// fica verdadeiro depois que a câmera ortográfica das vistas 2D é criada
+// (o laço de render e o resize começam antes desse trecho do arquivo)
+var orthoCameraReady = false;
 
 const camera = new THREE.PerspectiveCamera(55, 1, 0.05, 10000);
 camera.position.set(12, 10, 12);
@@ -123,6 +127,8 @@ camera.position.set(12, 10, 12);
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.outputEncoding = THREE.sRGBEncoding;
+// planos de corte locais (ferramenta de corte e vistas 2D)
+renderer.localClippingEnabled = true;
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
@@ -160,6 +166,7 @@ function resizeRenderer() {
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   renderer.setSize(w, h, false);
+  if (typeof updateOrthoFrustum === "function" && orthoCameraReady) updateOrthoFrustum();
 }
 
 new ResizeObserver(resizeRenderer).observe(viewport);
@@ -167,8 +174,12 @@ resizeRenderer();
 
 function animate() {
   requestAnimationFrame(animate);
-  controls.update();
-  renderer.render(scene, camera);
+  if (orthoCameraReady && view2D) {
+    renderer.render(scene, orthoCamera);
+  } else {
+    controls.update();
+    renderer.render(scene, camera);
+  }
 }
 animate();
 
@@ -228,7 +239,6 @@ async function loadIfcFile(file) {
     modelBox = new THREE.Box3().setFromObject(model);
     const modelSize = modelBox.getSize(new THREE.Vector3());
     bridgeAxis = modelSize.x >= modelSize.z ? "x" : "z";
-    clearViewSlice();
     fitCameraToBox(modelBox);
 
     fileNameEl.textContent = file.name;
@@ -563,10 +573,9 @@ function clearModel() {
   updateMeasureBadge();
   showPropertiesEmpty();
   treeRoot.innerHTML = "";
+  exit2DView();
   viewGroups = new Map();
   buildViewButtonsUI();
-  viewClipPlanes = [];
-  applyClipping();
 }
 
 function collectGeometryIds(model) {
@@ -654,85 +663,505 @@ function computeBoxForIds(model, idSet) {
   return box;
 }
 
-// Eixo horizontal predominante do modelo inteiro ("x" ou "z") — usado como
-// direção de corte/vista consistente para todos os botões da aba "Vistas"
-// (igual um corte do Revit: sempre perpendicular ao eixo longitudinal da
-// obra, não ao formato de cada grupo individual). Calculado uma vez ao
-// carregar o modelo (ver loadIfcFile).
+/* =====================================================================
+   Vistas 2D — planta, laterais e cortes transversais (estilo folha do
+   Revit): câmera ortográfica sem rotação (só pan e zoom), fundo de papel,
+   o que é cortado em cinza com contorno escuro, o que está além em
+   "projeção" (preenchimento claro + linhas), danos hachurados na cor da
+   FACE. Os desenhos ficam na camada LAYER_2D, que só a câmera
+   ortográfica enxerga — o modelo 3D continua intacto na camada 0.
+   ===================================================================== */
+const LAYER_2D = 1;
+
+// Eixo horizontal predominante do modelo ("x" ou "z", em coordenadas do
+// three.js), calculado ao carregar. O web-ifc converte IFC→three como
+// (X, Z, −Y), então o sentido "crescente" da obra é +X do IFC (three +x)
+// ou +Y do IFC (three −z).
 let bridgeAxis = "x";
 
-function axisUnitVector(axis) {
-  return axis === "x" ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, 1);
+function bridgeDirection() {
+  return bridgeAxis === "x" ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, -1);
+}
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+// lado direito de quem anda no sentido crescente da obra
+function bridgeRightSide() {
+  return new THREE.Vector3().crossVectors(bridgeDirection(), WORLD_UP).normalize();
 }
 
-// Enquadra a câmera "de frente" pra uma caixa, olhando ao longo do eixo
-// informado (perpendicular a ele) — usado pelos botões de vista.
-function fitCameraToBoxAlongAxis(box, axis, margin = 1.8) {
+const orthoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100000);
+orthoCamera.layers.set(LAYER_2D);
+[hemiLight, dirLight, dirLight2].forEach((l) => l.layers.enable(LAYER_2D));
+let orthoHalfHeight = 10;
+
+// view2D: null no modo 3D; no modo 2D guarda a definição da vista atual
+// { kind: "plan"|"side"|"section", title, forward, up, planes, flipped, spec }
+let view2D = null;
+let drawingRoot = null;
+orthoCameraReady = true;
+
+function drawingPalette() {
+  const dark = document.documentElement.getAttribute("data-theme") === "dark";
+  return dark
+    ? { paper: 0x1d1f23, fill: 0x24272c, planLower: 0x3b3f46, edge: 0x7d838d, edgeStrong: 0xd5d9df, cut: 0x565b63, cutEdge: 0xeef0f2 }
+    : { paper: 0xffffff, fill: 0xffffff, planLower: 0xe1e1e1, edge: 0x9b9b9b, edgeStrong: 0x3f3f3f, cut: 0xd1d1d1, cutEdge: 0x3a3a3a };
+}
+
+function updateOrthoFrustum() {
+  const w = viewport.clientWidth || 1;
+  const h = viewport.clientHeight || 1;
+  const aspect = w / h;
+  orthoCamera.left = -orthoHalfHeight * aspect;
+  orthoCamera.right = orthoHalfHeight * aspect;
+  orthoCamera.top = orthoHalfHeight;
+  orthoCamera.bottom = -orthoHalfHeight;
+  orthoCamera.updateProjectionMatrix();
+}
+
+// Enquadra a câmera ortográfica numa caixa, olhando na direção `forward`
+// com `up` para cima na tela.
+function fitOrthoToBox(box, forward, up, margin = 1.12) {
   if (!box || box.isEmpty()) return;
-  const size = new THREE.Vector3();
-  const center = new THREE.Vector3();
-  box.getSize(size);
-  box.getCenter(center);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const right = new THREE.Vector3().crossVectors(forward, up).normalize();
+  const width = Math.abs(size.x * right.x) + Math.abs(size.y * right.y) + Math.abs(size.z * right.z);
+  const height = Math.abs(size.x * up.x) + Math.abs(size.y * up.y) + Math.abs(size.z * up.z);
+  const aspect = (viewport.clientWidth || 1) / (viewport.clientHeight || 1);
+  orthoHalfHeight = Math.max(height / 2, width / 2 / aspect, 0.5) * margin;
 
-  const dir = axisUnitVector(axis).clone();
-  dir.y = 0.22;
-  dir.normalize();
-
-  // a distância de enquadramento ignora a espessura ao longo do eixo de
-  // corte (que agora é só uma fatia fina) e considera a largura/altura
-  // reais do grupo, senão o zoom ficaria exagerado.
-  const widthAxisSize = axis === "x" ? size.z : size.x;
-  const frameDim = Math.max(widthAxisSize, size.y, 1.0);
-  const fov = camera.fov * (Math.PI / 180);
-  let dist = (frameDim / 2) / Math.tan(fov / 2);
-  dist *= margin;
-
-  camera.position.copy(center).addScaledVector(dir, dist);
-  camera.near = Math.max(dist / 1000, 0.01);
-  camera.far = dist * 1000;
-  camera.updateProjectionMatrix();
-
-  controls.target.copy(center);
-  controls.update();
+  const diag = Math.max(size.length(), 1);
+  const span = (modelBox ? modelBox.getSize(new THREE.Vector3()).length() : diag) + diag;
+  orthoCamera.up.copy(up);
+  orthoCamera.position.copy(center).addScaledVector(forward, -span);
+  orthoCamera.near = 0.1;
+  orthoCamera.far = span * 3;
+  orthoCamera.zoom = 1;
+  orthoCamera.lookAt(center);
+  updateOrthoFrustum();
+  orthoCamera.updateMatrixWorld();
 }
 
-// Planos de corte usados pelos botões de vista (independentes do plano de
-// corte manual da ferramenta "Plano de corte") — formam uma "fatia" fina
-// em torno do grupo selecionado, perpendicular ao eixo longitudinal do
-// modelo, pra que elementos vizinhos não fiquem na frente tapando a vista
-// (igual um corte/planta do Revit, que só mostra o que está na fatia).
-let viewClipPlanes = [];
-
-function setViewSlice(box, axis) {
-  const size = new THREE.Vector3();
-  const center = new THREE.Vector3();
-  box.getSize(size);
-  box.getCenter(center);
-
-  const axisKey = axis;
-  const groupThickness = size[axisKey] || 0;
-  const halfThickness = Math.max(groupThickness * 0.75, 0.6);
-  const centerCoord = center[axisKey];
-  const axisVec = axisUnitVector(axis);
-
-  const planeNear = new THREE.Plane(axisVec.clone(), -(centerCoord - halfThickness));
-  const planeFar = new THREE.Plane(axisVec.clone().negate(), centerCoord + halfThickness);
-  viewClipPlanes = [planeNear, planeFar];
-  applyClipping();
+function screenToWorld2D(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const v = new THREE.Vector3(
+    ((clientX - rect.left) / rect.width) * 2 - 1,
+    -((clientY - rect.top) / rect.height) * 2 + 1,
+    0
+  );
+  orthoCamera.updateMatrixWorld();
+  return v.unproject(orthoCamera);
 }
 
-function clearViewSlice() {
-  if (!viewClipPlanes.length) return;
-  viewClipPlanes = [];
-  applyClipping();
+// Navegação 2D: arrastar (qualquer botão) move, roda dá zoom no cursor.
+let pan2DLast = null;
+canvas.addEventListener("pointerdown", (e) => {
+  if (!view2D) return;
+  pan2DLast = { x: e.clientX, y: e.clientY };
+});
+window.addEventListener("pointermove", (e) => {
+  if (!view2D || !pan2DLast) return;
+  const a = screenToWorld2D(pan2DLast.x, pan2DLast.y);
+  const b = screenToWorld2D(e.clientX, e.clientY);
+  orthoCamera.position.add(a.sub(b));
+  orthoCamera.updateMatrixWorld();
+  pan2DLast = { x: e.clientX, y: e.clientY };
+});
+window.addEventListener("pointerup", () => { pan2DLast = null; });
+canvas.addEventListener("contextmenu", (e) => { if (view2D) e.preventDefault(); });
+canvas.addEventListener("wheel", (e) => {
+  if (!view2D) return;
+  e.preventDefault();
+  const before = screenToWorld2D(e.clientX, e.clientY);
+  const factor = Math.exp(-e.deltaY * 0.0015);
+  orthoCamera.zoom = Math.min(Math.max(orthoCamera.zoom * factor, 0.05), 400);
+  orthoCamera.updateProjectionMatrix();
+  const after = screenToWorld2D(e.clientX, e.clientY);
+  orthoCamera.position.add(before.sub(after));
+  orthoCamera.updateMatrixWorld();
+}, { passive: false });
+
+function visibleElementIds() {
+  const ids = new Set();
+  allElementIds.forEach((id) => { if (!isElementHidden(id)) ids.add(id); });
+  return ids;
 }
 
-function focusViewGroup(ids) {
-  if (!currentModel || !ids || !ids.size) return;
-  const box = computeBoxForIds(currentModel, ids);
-  if (!box) return;
-  fitCameraToBoxAlongAxis(box, bridgeAxis);
-  setViewSlice(box, bridgeAxis);
+function faceLetterById() {
+  const map = new Map();
+  faceColorAssignments.forEach((set, letter) => set.forEach((id) => map.set(id, letter)));
+  return map;
+}
+
+// Material de preenchimento hachurado (linhas verticais em espaço de tela)
+// para os danos, igual ao padrão de hachura das vistas de danos do Revit.
+function makeHatchMaterial(colorHex, planes) {
+  const mat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    clippingPlanes: planes,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "#include <dithering_fragment>",
+      "#include <dithering_fragment>\n" +
+        "  float hatchLine = step(mod(gl_FragCoord.x, 6.0), 1.4);\n" +
+        "  gl_FragColor.a = max(hatchLine, 0.14);"
+    );
+  };
+  mat.customProgramCacheKey = () => "dano-hatch";
+  return mat;
+}
+
+function disposeDrawing() {
+  if (!drawingRoot) return;
+  scene.remove(drawingRoot);
+  drawingRoot.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) o.material.dispose();
+  });
+  drawingRoot = null;
+}
+
+function setLayer2D(obj) {
+  obj.traverse((o) => o.layers.set(LAYER_2D));
+}
+
+// Monta (ou remonta) o desenho da vista 2D atual a partir da geometria do
+// modelo: uma única passada pelos triângulos separa os elementos visíveis
+// em categorias (elementos comuns, faixa superior/inferior na planta,
+// danos por letra de FACE), cada uma com seu preenchimento + arestas.
+function rebuild2DView() {
+  disposeDrawing();
+  if (!view2D || !currentModel) return;
+
+  const pal = drawingPalette();
+  scene.background = new THREE.Color(pal.paper);
+
+  const geom = currentModel.geometry;
+  const posAttr = geom.getAttribute("position");
+  const idAttr = geom.getAttribute("expressID");
+  const index = geom.index ? geom.index.array : null;
+  const triCount = index ? index.length / 3 : posAttr.count / 3;
+  const vIndex = (k) => (index ? index[k] : k);
+  const mw = currentModel.matrixWorld;
+
+  const visible = visibleElementIds();
+  const faceOf = faceLetterById();
+  const planes = view2D.planes;
+
+  // Planta: elementos cuja base fica na metade de cima da altura visível
+  // (tabuleiro, vigas, transversinas, travessas, guarda-corpo...) ficam
+  // transparentes, com contorno forte; os de baixo (pilares, blocos,
+  // fundações) ficam opacos — assim dá pra enxergar o que está sob o
+  // tabuleiro sem perder o contorno dele.
+  let upperIds = null;
+  if (view2D.kind === "plan") {
+    const minYById = new Map();
+    const v = new THREE.Vector3();
+    let yMin = Infinity, yMax = -Infinity;
+    for (let i = 0; i < posAttr.count; i++) {
+      const id = idAttr.getX(i);
+      if (!visible.has(id)) continue;
+      v.fromBufferAttribute(posAttr, i).applyMatrix4(mw);
+      if (v.y < yMin) yMin = v.y;
+      if (v.y > yMax) yMax = v.y;
+      const cur = minYById.get(id);
+      if (cur === undefined || v.y < cur) minYById.set(id, v.y);
+    }
+    const threshold = yMin + (yMax - yMin) * 0.5;
+    upperIds = new Set();
+    minYById.forEach((minY, id) => { if (minY >= threshold) upperIds.add(id); });
+  }
+
+  const buckets = new Map(); // categoria -> array de índices
+  const allIdx = [];
+  const push = (key, a, b, c) => {
+    let arr = buckets.get(key);
+    if (!arr) { arr = []; buckets.set(key, arr); }
+    arr.push(a, b, c);
+  };
+  for (let t = 0; t < triCount; t++) {
+    const a = vIndex(t * 3), b = vIndex(t * 3 + 1), c = vIndex(t * 3 + 2);
+    const id = idAttr.getX(a);
+    if (!visible.has(id)) continue;
+    allIdx.push(a, b, c);
+    const letter = faceOf.get(id);
+    if (letter) push("dano-" + letter, a, b, c);
+    else if (upperIds) push(upperIds.has(id) ? "upper" : "lower", a, b, c);
+    else push("base", a, b, c);
+  }
+
+  const root = new THREE.Group();
+  const modelSpace = new THREE.Group();
+  modelSpace.matrixAutoUpdate = false;
+  modelSpace.matrix.copy(mw);
+  root.add(modelSpace);
+
+  const makeGeom = (indices) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", posAttr);
+    g.setIndex(indices);
+    return g;
+  };
+  const addFillAndEdges = (indices, fillMat, edgeColor, opts = {}) => {
+    const g = makeGeom(indices);
+    if (fillMat) {
+      const mesh = new THREE.Mesh(g, fillMat);
+      mesh.renderOrder = opts.fillOrder || 3;
+      modelSpace.add(mesh);
+    }
+    const edges = new THREE.EdgesGeometry(g, 25);
+    const lineMat = new THREE.LineBasicMaterial({
+      color: edgeColor,
+      clippingPlanes: planes,
+      depthTest: opts.edgeDepthTest !== false,
+    });
+    const lines = new THREE.LineSegments(edges, lineMat);
+    lines.renderOrder = opts.edgeOrder || 4;
+    modelSpace.add(lines);
+    if (!fillMat) g.dispose();
+  };
+
+  const opaqueFill = (color) => new THREE.MeshBasicMaterial({
+    color, clippingPlanes: planes,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+  });
+
+  buckets.forEach((indices, key) => {
+    if (key.startsWith("dano-")) {
+      const letter = key.slice(5);
+      const color = FACE_COLOR_HEX[letter];
+      addFillAndEdges(indices, makeHatchMaterial(color, planes), color, { fillOrder: 6, edgeOrder: 7 });
+    } else if (key === "upper") {
+      const mat = new THREE.MeshBasicMaterial({
+        color: pal.planLower, transparent: true, opacity: 0.22, depthWrite: false,
+        side: THREE.DoubleSide, clippingPlanes: planes,
+      });
+      addFillAndEdges(indices, mat, pal.edgeStrong, { fillOrder: 5, edgeOrder: 5 });
+    } else if (key === "lower") {
+      addFillAndEdges(indices, opaqueFill(pal.planLower), pal.edge);
+    } else {
+      addFillAndEdges(indices, opaqueFill(pal.fill), pal.edge);
+    }
+  });
+
+  // Cortes: preenche a seção cortada (técnica de stencil — conta quantas
+  // faces de cada sólido ficam atrás do plano de corte; onde a contagem é
+  // ímpar, o ponto está "dentro" do material cortado) e desenha o contorno
+  // da seção calculando a interseção de cada triângulo com o plano.
+  const contentBox = new THREE.Box3();
+  if (view2D.kind === "section" && allIdx.length) {
+    const cutPlane = planes[0];
+    const allGeom = makeGeom(allIdx);
+    const stencilBase = {
+      depthWrite: false, depthTest: false, colorWrite: false,
+      stencilWrite: true, stencilFunc: THREE.AlwaysStencilFunc, clippingPlanes: [cutPlane],
+    };
+    const back = new THREE.MeshBasicMaterial({
+      ...stencilBase, side: THREE.BackSide,
+      stencilFail: THREE.IncrementWrapStencilOp, stencilZFail: THREE.IncrementWrapStencilOp, stencilZPass: THREE.IncrementWrapStencilOp,
+    });
+    const front = new THREE.MeshBasicMaterial({
+      ...stencilBase, side: THREE.FrontSide,
+      stencilFail: THREE.DecrementWrapStencilOp, stencilZFail: THREE.DecrementWrapStencilOp, stencilZPass: THREE.DecrementWrapStencilOp,
+    });
+    const backMesh = new THREE.Mesh(allGeom, back);
+    const frontMesh = new THREE.Mesh(allGeom, front);
+    backMesh.renderOrder = 1;
+    frontMesh.renderOrder = 1;
+    modelSpace.add(backMesh, frontMesh);
+
+    // contorno da seção + caixa do conteúdo dentro da fatia
+    const segs = [];
+    const p = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+    const d = [0, 0, 0];
+    const towardCamera = view2D.forward.clone().multiplyScalar(-0.002);
+    for (let k = 0; k < allIdx.length; k += 3) {
+      for (let j = 0; j < 3; j++) {
+        p[j].fromBufferAttribute(posAttr, allIdx[k + j]).applyMatrix4(mw);
+        d[j] = cutPlane.distanceToPoint(p[j]);
+        if (!planes.some((pl) => pl.distanceToPoint(p[j]) < -1e-6)) contentBox.expandByPoint(p[j]);
+      }
+      const pts = [];
+      for (let j = 0; j < 3; j++) {
+        const j2 = (j + 1) % 3;
+        if ((d[j] > 0 && d[j2] < 0) || (d[j] < 0 && d[j2] > 0)) {
+          const t = d[j] / (d[j] - d[j2]);
+          pts.push(new THREE.Vector3().lerpVectors(p[j], p[j2], t));
+        } else if (d[j] === 0) {
+          pts.push(p[j].clone());
+        }
+      }
+      if (pts.length >= 2) {
+        const farPlanes = planes.slice(1);
+        if (farPlanes.some((pl) => pl.distanceToPoint(pts[0]) < 0 && pl.distanceToPoint(pts[1]) < 0)) continue;
+        segs.push(pts[0].add(towardCamera), pts[1].add(towardCamera));
+        contentBox.expandByPoint(pts[0]).expandByPoint(pts[1]);
+      }
+    }
+    if (segs.length) {
+      const cutGeom = new THREE.BufferGeometry().setFromPoints(segs);
+      const cutLines = new THREE.LineSegments(cutGeom, new THREE.LineBasicMaterial({ color: pal.cutEdge }));
+      cutLines.renderOrder = 8;
+      root.add(cutLines);
+    }
+
+    // plano de tampa: só pinta onde o stencil ficou diferente de zero
+    const capSize = (modelBox ? modelBox.getSize(new THREE.Vector3()).length() : 100) * 3;
+    const capMat = new THREE.MeshBasicMaterial({
+      color: pal.cut,
+      stencilWrite: true, stencilRef: 0, stencilFunc: THREE.NotEqualStencilFunc,
+      stencilFail: THREE.ReplaceStencilOp, stencilZFail: THREE.ReplaceStencilOp, stencilZPass: THREE.ReplaceStencilOp,
+    });
+    const cap = new THREE.Mesh(new THREE.PlaneGeometry(capSize, capSize), capMat);
+    const center = (modelBox ? modelBox.getCenter(new THREE.Vector3()) : new THREE.Vector3());
+    cutPlane.projectPoint(center, cap.position);
+    cap.lookAt(cap.position.clone().sub(view2D.forward));
+    cap.renderOrder = 2;
+    cap.onAfterRender = (r) => r.clearStencil();
+    root.add(cap);
+  } else {
+    const v = new THREE.Vector3();
+    for (let i = 0; i < posAttr.count; i++) {
+      if (!visible.has(idAttr.getX(i))) continue;
+      contentBox.expandByPoint(v.fromBufferAttribute(posAttr, i).applyMatrix4(mw));
+    }
+  }
+
+  setLayer2D(root);
+  scene.add(root);
+  drawingRoot = root;
+  view2D.contentBox = contentBox.isEmpty() ? (modelBox ? modelBox.clone() : null) : contentBox;
+}
+
+const view2DBar = document.getElementById("view2d-bar");
+const view2DTitle = document.getElementById("view2d-title");
+const view2DFlip = document.getElementById("view2d-flip");
+const view2DExit = document.getElementById("view2d-exit");
+const hintTextEl = document.getElementById("hint-text");
+const HINT_3D = hintTextEl ? hintTextEl.textContent : "";
+
+// Monta a definição de uma vista a partir do pedido do botão:
+// spec = { kind: "plan" } | { kind: "side", side: "right"|"left" } |
+//        { kind: "section", label, ids, mode: "front"|"middle" }
+function buildViewDefinition(spec, flipped) {
+  const A = bridgeDirection();
+  const R = bridgeRightSide();
+  if (spec.kind === "plan") {
+    // de cima, sentido crescente da obra para a direita, lado esquerdo em
+    // cima (com a obra ao longo do X do IFC, isso é o norte do Revit)
+    return { kind: "plan", title: "PLANTA", forward: new THREE.Vector3(0, -1, 0), up: R.clone().negate(), planes: [] };
+  }
+  if (spec.kind === "side") {
+    const right = spec.side === "right";
+    return {
+      kind: "side",
+      title: right ? "LATERAL DIREITA" : "LATERAL ESQUERDA",
+      forward: right ? R.clone().negate() : R.clone(),
+      up: WORLD_UP.clone(),
+      planes: [],
+    };
+  }
+  // corte transversal: olha no sentido crescente da obra (lado direito
+  // fica à direita da tela); "Inverter sentido" olha do outro lado.
+  const box = computeBoxForIds(currentModel, spec.ids);
+  if (!box) return null;
+  // transições: por padrão olha a partir do vão da ponte em direção à
+  // ponta (mostra a face do encontro voltada para dentro, que é a que se
+  // inspeciona); apoios e tramos: sempre no sentido crescente da obra.
+  let lookBackward = false;
+  if (spec.inward && modelBox) {
+    const groupCenter = box.getCenter(new THREE.Vector3()).dot(A);
+    const modelCenter = modelBox.getCenter(new THREE.Vector3()).dot(A);
+    lookBackward = groupCenter < modelCenter;
+  }
+  if (flipped) lookBackward = !lookBackward;
+  const forward = lookBackward ? A.clone().negate() : A.clone();
+  const along = (pt) => pt.dot(forward);
+  const lo = Math.min(along(box.min), along(box.max));
+  const hi = Math.max(along(box.min), along(box.max));
+  const eps = 0.03;
+  let cutAt, farAt;
+  if (spec.mode === "middle") {
+    cutAt = (lo + hi) / 2;
+    farAt = hi + eps;
+  } else {
+    // corta logo antes do grupo: o que atravessa (tabuleiro, vigas) aparece
+    // cortado e o apoio/transição aparece em vista, como no Revit
+    cutAt = lo - eps;
+    farAt = hi + eps;
+  }
+  const near = new THREE.Plane(forward.clone(), -cutAt);
+  const far = new THREE.Plane(forward.clone().negate(), farAt);
+  return { kind: "section", title: "CORTE — " + spec.label, forward, up: WORLD_UP.clone(), planes: [near, far] };
+}
+
+function enter2DView(spec, { flipped = false } = {}) {
+  if (!currentModel) return;
+  const def = buildViewDefinition(spec, flipped);
+  if (!def) return;
+
+  // ferramentas que só fazem sentido no 3D
+  if (explodeActive) setExplodeActive(false);
+  if (sectionActive) toolSection.click();
+
+  view2D = { ...def, spec, flipped };
+  controls.enabled = false;
+  highlightHover(null);
+  HOVER_MATERIAL.clippingPlanes = def.planes;
+  SELECT_MATERIAL.clippingPlanes = def.planes;
+  if (selectedID !== null) highlightSelection(selectedID);
+
+  rebuild2DView();
+  if (view2D.contentBox) fitOrthoToBox(view2D.contentBox, def.forward, def.up);
+
+  view2DTitle.textContent = def.title;
+  view2DFlip.classList.toggle("hidden", def.kind !== "section");
+  view2DBar.classList.remove("hidden");
+  if (hintTextEl) hintTextEl.textContent = "Arrastar: mover · Roda: zoom · Clique: propriedades";
+  markActiveViewButton();
+}
+
+function exit2DView() {
+  if (!view2D) return;
+  view2D = null;
+  disposeDrawing();
+  controls.enabled = true;
+  HOVER_MATERIAL.clippingPlanes = null;
+  SELECT_MATERIAL.clippingPlanes = null;
+  view2DBar.classList.add("hidden");
+  if (hintTextEl) hintTextEl.textContent = HINT_3D;
+  updateGridColor();
+  markActiveViewButton();
+}
+
+// Mantém o enquadramento atual e só redesenha (visibilidade/tema mudaram)
+function refresh2DView() {
+  if (!view2D) return;
+  rebuild2DView();
+}
+
+view2DExit.addEventListener("click", exit2DView);
+view2DFlip.addEventListener("click", () => {
+  if (view2D && view2D.kind === "section") enter2DView(view2D.spec, { flipped: !view2D.flipped });
+});
+
+function fit2DToBox(box) {
+  if (!view2D || !box) return;
+  fitOrthoToBox(box, view2D.forward, view2D.up, 1.6);
+}
+
+let activeViewKey = null;
+function markActiveViewButton() {
+  activeViewKey = view2D ? view2D.spec.key : null;
+  viewsContent.querySelectorAll(".view-btn").forEach((b) => {
+    b.classList.toggle("active", !!activeViewKey && b.dataset.viewKey === activeViewKey);
+  });
 }
 
 function naturalCompare(a, b) {
@@ -745,9 +1174,8 @@ function naturalCompare(a, b) {
 // Apoio), com um botão por valor distinto encontrado.
 function buildViewButtonsUI() {
   viewsContent.innerHTML = "";
-  const fieldKeys = VIEW_GROUP_FIELDS.map((f) => f.key).filter((k) => viewGroups.has(k) && viewGroups.get(k).size);
 
-  if (!fieldKeys.length) {
+  if (!currentModel) {
     viewsEmpty.classList.remove("hidden");
     viewsContent.classList.add("hidden");
     return;
@@ -755,33 +1183,51 @@ function buildViewButtonsUI() {
   viewsEmpty.classList.add("hidden");
   viewsContent.classList.remove("hidden");
 
-  fieldKeys.forEach((fieldKey) => {
-    const valueMap = viewGroups.get(fieldKey);
-    const entries = Array.from(valueMap.values()).sort((a, b) => naturalCompare(a.value, b.value));
-    const fieldLabel = entries[0].label;
-
+  const addGroup = (title, items) => {
     const groupEl = document.createElement("div");
     groupEl.className = "view-group";
-
     const titleEl = document.createElement("div");
     titleEl.className = "view-group-title";
-    titleEl.textContent = fieldLabel;
+    titleEl.textContent = title;
     groupEl.appendChild(titleEl);
-
-    entries.forEach((entry) => {
+    items.forEach(({ label, spec }) => {
       const btn = document.createElement("button");
       btn.className = "view-btn";
-      btn.textContent = (fieldLabel + " " + entry.value).toUpperCase();
-      btn.addEventListener("click", () => focusViewGroup(entry.ids));
+      btn.textContent = label;
+      btn.dataset.viewKey = spec.key;
+      btn.addEventListener("click", () => enter2DView(spec));
       groupEl.appendChild(btn);
     });
-
     viewsContent.appendChild(groupEl);
+  };
+
+  addGroup("Planta e laterais", [
+    { label: "PLANTA", spec: { key: "plan", kind: "plan" } },
+    { label: "LATERAL DIREITA", spec: { key: "side-right", kind: "side", side: "right" } },
+    { label: "LATERAL ESQUERDA", spec: { key: "side-left", kind: "side", side: "left" } },
+  ]);
+
+  // cortes transversais: transições e apoios primeiro, tramos por último
+  const sectionGroups = [
+    { key: "transicao", title: "Cortes — Transições", mode: "front" },
+    { key: "apoio", title: "Cortes — Apoios", mode: "front" },
+    { key: "tramo", title: "Cortes — Tramos", mode: "middle" },
+  ];
+  sectionGroups.forEach(({ key, title, mode }) => {
+    const valueMap = viewGroups.get(key);
+    if (!valueMap || !valueMap.size) return;
+    const entries = Array.from(valueMap.values()).sort((a, b) => naturalCompare(a.value, b.value));
+    addGroup(title, entries.map((entry) => {
+      const label = (entry.label + " " + entry.value).toUpperCase();
+      return { label, spec: { key: key + ":" + normalizeForMatch(entry.value), kind: "section", label, ids: entry.ids, mode, inward: key === "transicao" } };
+    }));
   });
+
+  markActiveViewButton();
 }
 
 toolHome.addEventListener("click", () => {
-  clearViewSlice();
+  exit2DView();
   if (modelBox) fitCameraToBox(modelBox);
 });
 
@@ -802,6 +1248,7 @@ toolPan.addEventListener("click", () => {
 let wireframeActive = false;
 toolWireframe.addEventListener("click", () => {
   if (!currentModel) return;
+  exit2DView();
   wireframeActive = !wireframeActive;
   toolWireframe.classList.toggle("active", wireframeActive);
   const materials = Array.isArray(currentModel.material) ? currentModel.material : [currentModel.material];
@@ -836,8 +1283,9 @@ function updateClipPlaneFromSlider() {
 }
 
 function applyClipping() {
-  const planes = [...(sectionActive ? [clipPlane] : []), ...viewClipPlanes];
-  renderer.localClippingEnabled = planes.length > 0;
+  const planes = sectionActive ? [clipPlane] : [];
+  // sempre ligado: as vistas 2D usam planos de corte próprios
+  renderer.localClippingEnabled = true;
   if (currentModel) {
     const materials = Array.isArray(currentModel.material) ? currentModel.material : [currentModel.material];
     materials.forEach((m) => { if (m) { m.clippingPlanes = planes; m.clipShadows = true; } });
@@ -845,6 +1293,7 @@ function applyClipping() {
 }
 
 toolSection.addEventListener("click", () => {
+  if (!sectionActive) exit2DView();
   sectionActive = !sectionActive;
   toolSection.classList.toggle("active", sectionActive);
   sectionPanel.classList.toggle("hidden", !sectionActive);
@@ -985,7 +1434,10 @@ function applyExplodeOffset() {
   });
 }
 
-toolExplode.addEventListener("click", () => setExplodeActive(!explodeActive));
+toolExplode.addEventListener("click", () => {
+  if (!explodeActive) exit2DView();
+  setExplodeActive(!explodeActive);
+});
 explodeSlider.addEventListener("input", applyExplodeOffset);
 
 /* =====================================================================
@@ -1038,6 +1490,7 @@ function addMeasurePoint(point) {
   const marker = new THREE.Mesh(markerGeom, markerMat);
   marker.position.copy(point);
   marker.renderOrder = 999;
+  marker.layers.enable(LAYER_2D);
   measureHelperGroup.add(marker);
 
   if (measurePoints.length === 2) {
@@ -1045,6 +1498,7 @@ function addMeasurePoint(point) {
     const lineMat = new THREE.LineBasicMaterial({ color: 0xff7a00, depthTest: false });
     const line = new THREE.Line(lineGeom, lineMat);
     line.renderOrder = 999;
+    line.layers.enable(LAYER_2D);
     measureHelperGroup.add(line);
   }
   updateMeasureBadge();
@@ -1130,20 +1584,32 @@ function pickAt(clientX, clientY) {
   const rect = canvas.getBoundingClientRect();
   pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
   pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointerNDC, camera);
+  raycaster.setFromCamera(pointerNDC, view2D ? orthoCamera : camera);
   // currentModel é a malha única com TODA a geometria (mesmo a de elementos
   // ocultos — eles só deixam de ser desenhados via o subset "visible-filtered"
   // e model.visible=false, o que não afeta o raycast). Por isso não basta
   // pegar o primeiro acerto: percorremos os acertos em ordem de distância e
   // ignoramos os que caem em elemento oculto, pra achar o que está atrás dele.
   const hits = raycaster.intersectObject(currentModel, false);
+  const planes = view2D ? view2D.planes : [];
+  let first = null;
   for (const hit of hits) {
     if (hit.faceIndex === undefined) continue;
+    // nas vistas de corte, ignora o que foi cortado fora da fatia
+    if (planes.length && planes.some((pl) => pl.distanceToPoint(hit.point) < -1e-4)) continue;
     const expressID = ifcManager.getExpressId(currentModel.geometry, hit.faceIndex);
     if (isElementHidden(expressID)) continue;
-    return { expressID, point: hit.point };
+    const result = { expressID, point: hit.point };
+    // na planta o tabuleiro fica transparente por cima de tudo: um dano
+    // visível por baixo dele tem prioridade no clique
+    if (view2D && view2D.kind === "plan") {
+      if (!first) first = result;
+      if (faceLetterById().has(expressID)) return result;
+      continue;
+    }
+    return result;
   }
-  return null;
+  return first;
 }
 
 function highlightHover(id) {
@@ -1163,6 +1629,7 @@ function highlightHover(id) {
     material: HOVER_MATERIAL,
   });
   alignSubsetToModel(mesh);
+  if (mesh) mesh.layers.enable(LAYER_2D);
 }
 
 function highlightSelection(id) {
@@ -1180,6 +1647,7 @@ function highlightSelection(id) {
     material: SELECT_MATERIAL,
   });
   alignSubsetToModel(mesh);
+  if (mesh) mesh.layers.enable(LAYER_2D);
 }
 
 async function selectElement(id, { focus = false } = {}) {
@@ -1189,7 +1657,8 @@ async function selectElement(id, { focus = false } = {}) {
   highlightTreeSelection(id);
   if (focus && currentModel) {
     const box = computeBoxForIds(currentModel, new Set([id]));
-    if (box) fitCameraToBox(box, 2.2);
+    if (box && view2D) fit2DToBox(box);
+    else if (box) fitCameraToBox(box, 2.2);
   }
 }
 
@@ -1439,7 +1908,6 @@ toolReset.addEventListener("click", () => {
   isolatedId = null;
   topoVisible = true;
   updateTopoToggleUI();
-  clearViewSlice();
   rebuildVisibilityFilter();
 });
 
@@ -1451,6 +1919,7 @@ function rebuildVisibilityFilter() {
     currentModel.visible = true;
     updateTreeSelectableStates();
     updateFaceColorSubsets();
+    refresh2DView();
     return;
   }
 
@@ -1471,6 +1940,7 @@ function rebuildVisibilityFilter() {
   alignSubsetToModel(mesh);
   updateTreeSelectableStates();
   updateFaceColorSubsets();
+  refresh2DView();
 }
 
 // Atualiza o estado (des)habilitado de cada folha da árvore do modelo para

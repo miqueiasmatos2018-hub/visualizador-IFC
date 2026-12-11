@@ -379,6 +379,68 @@ input[type="range"] {
 
 #measure-badge strong { color: var(--accent); }
 
+/* barra das vistas 2D (planta / laterais / cortes) */
+#view2d-bar {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 5px 6px 5px 8px;
+  font-size: 12.5px;
+  z-index: 26;
+}
+
+#view2d-bar.hidden { display: none; }
+
+.view2d-tag {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--accent);
+  background: var(--icon-active-bg);
+  border-radius: 999px;
+  padding: 2px 7px;
+}
+
+#view2d-title {
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  margin-right: 6px;
+}
+
+.view2d-btn {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.view2d-btn:hover { background: var(--panel-alt); }
+.view2d-btn.hidden { display: none; }
+
+.view2d-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.view2d-btn-primary:hover { background: var(--accent); filter: brightness(1.08); }
+
+.view-btn.active {
+  background: var(--icon-active-bg);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 /* -------------------------------------------------------------- sidebar */
 
 #sidebar {

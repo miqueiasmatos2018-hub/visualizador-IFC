@@ -95,7 +95,7 @@ function applyTheme(theme) {
   iconMoon.classList.toggle("hidden", theme !== "dark");
   try { localStorage.setItem("ifc-viewer-theme", theme); } catch (e) { /* ignora */ }
   updateGridColor();
-  if (orthoCameraReady && view2D) refresh2DView();
+  if (orthoCameraReady) onThemeChanged2D();
 }
 
 function initTheme() {
@@ -120,6 +120,8 @@ const scene = new THREE.Scene();
 // fica verdadeiro depois que a câmera ortográfica das vistas 2D é criada
 // (o laço de render e o resize começam antes desse trecho do arquivo)
 var orthoCameraReady = false;
+// cor de fundo da cena 3D (acompanha o tema; ver updateGridColor)
+var background3D = null;
 
 const camera = new THREE.PerspectiveCamera(55, 1, 0.05, 10000);
 camera.position.set(12, 10, 12);
@@ -156,7 +158,8 @@ scene.add(dirLight2);
 // acompanhar o tema manualmente.
 function updateGridColor() {
   const color = cssVar("--canvas-bg-top") || "#dfe4e8";
-  scene.background = new THREE.Color(color);
+  background3D = new THREE.Color(color);
+  scene.background = background3D;
 }
 
 function resizeRenderer() {
@@ -175,11 +178,14 @@ resizeRenderer();
 function animate() {
   requestAnimationFrame(animate);
   if (orthoCameraReady && view2D) {
+    scene.background = paperColor;
     renderer.render(scene, orthoCamera);
   } else {
+    if (background3D) scene.background = background3D;
     controls.update();
     renderer.render(scene, camera);
   }
+  if (orthoCameraReady) renderMinimap();
 }
 animate();
 
@@ -233,12 +239,17 @@ async function loadIfcFile(file) {
     currentModelID = model.modelID;
     allElementIds = collectGeometryIds(model);
 
-    await applyDefaultCategoryFilters();
-    await applyFaceColorCoding();
-
     modelBox = new THREE.Box3().setFromObject(model);
-    const modelSize = modelBox.getSize(new THREE.Vector3());
-    bridgeAxis = modelSize.x >= modelSize.z ? "x" : "z";
+    await applyDefaultCategoryFilters();
+
+    // eixo da obra pelo que fica visível (sem topografia, piso, vazios),
+    // pra um terreno mais largo que a ponte não inverter o eixo
+    const structBox = new THREE.Box3();
+    getElementBoxes().forEach((b, id) => { if (!hiddenIds.has(id)) structBox.union(b); });
+    const axisSize = (structBox.isEmpty() ? modelBox : structBox).getSize(new THREE.Vector3());
+    bridgeAxis = axisSize.x >= axisSize.z ? "x" : "z";
+
+    await applyFaceColorCoding();
     fitCameraToBox(modelBox);
 
     fileNameEl.textContent = file.name;
@@ -441,6 +452,17 @@ const VIEW_GROUP_FIELDS = [
 // viewGroups: Map<fieldKey, Map<valorNormalizado, { label, value, ids: Set }>>
 let viewGroups = new Map();
 
+// Remove do valor a palavra do próprio campo (ex.: APOIO = "APOIO 01" → "01"),
+// pra que "01" e "APOIO 01" caiam no mesmo grupo e o botão não saia
+// "APOIO APOIO 01".
+function stripFieldWord(fieldKey, value) {
+  const norm = normalizeForMatch(value).replace(/[\s_\-]+/g, " ").trim();
+  const stripped = norm.startsWith(fieldKey + " ") ? norm.slice(fieldKey.length + 1).trim() : norm;
+  const rawWords = value.trim().split(/[\s_\-]+/);
+  const displayValue = norm.startsWith(fieldKey + " ") ? rawWords.slice(1).join(" ") : value.trim();
+  return { key: stripped, display: displayValue || value.trim() };
+}
+
 function extractViewGroupFields(psets) {
   const found = {};
   for (const pset of psets || []) {
@@ -460,6 +482,45 @@ function extractViewGroupFields(psets) {
   return found;
 }
 
+function findTextoField(psets, fieldNorm) {
+  for (const pset of psets || []) {
+    if (normalizeForMatch(ifcValueToString(pset && pset.Name) || "") !== "texto") continue;
+    for (const p of (pset && pset.HasProperties) || []) {
+      if (!p || typeof p !== "object") continue;
+      if (normalizeForMatch(ifcValueToString(p.Name) || "") !== fieldNorm) continue;
+      return ifcValueToString("NominalValue" in p ? p.NominalValue : p.Value);
+    }
+  }
+  return null;
+}
+
+// Informações por elemento usadas pelas vistas 2D e pela mini planta:
+// família (1º trecho do Nome, normalizado), NOME e CODIGO do bloco Texto.
+let elementInfo = new Map();
+
+// Danos de pista/tabuleiro — saem da vista PLANTA junto com o pavimento
+// (continuam aparecendo na vista TABULEIRO).
+const PISTA_DANO_NAMES = [
+  "ancoragem inadequada da defensa metalica",
+  "berco para junta danificado",
+  "buraco na pista",
+  "calcada destruida",
+  "desnivel na pista",
+  "guarda rodas ou barreira destruido",
+  "guarda corpo destruido",
+  "junta danificada",
+  "pavimento danificado",
+];
+
+function normalizePhrase(str) {
+  return normalizeForMatch(str).replace(/[\s_\-]+/g, " ").trim();
+}
+
+function isPistaDanoName(nome) {
+  const n = normalizePhrase(nome || "");
+  return !!n && PISTA_DANO_NAMES.some((p) => n.startsWith(p));
+}
+
 // Único laço que passa por todos os elementos do modelo buscando, de uma
 // vez, (1) a cor por FACE dos elementos de Dano e (2) os campos
 // Tramo/Transição/Apoio usados nos botões de vista — evita duas
@@ -467,6 +528,7 @@ function extractViewGroupFields(psets) {
 async function applyFaceColorCoding() {
   faceColorAssignments = new Map();
   viewGroups = new Map();
+  elementInfo = new Map();
   if (currentModelID === null) return;
 
   for (const id of allElementIds) {
@@ -487,6 +549,14 @@ async function applyFaceColorCoding() {
       psets = null;
     }
 
+    elementInfo.set(id, {
+      family: normalizePhrase(name.split(":")[0] || ""),
+      name,
+      nome: findTextoField(psets, "nome"),
+      codigo: findTextoField(psets, "codigo"),
+      isDano,
+    });
+
     if (isDano) {
       let letter = (findFaceValue(psets) || "").toString().trim().toUpperCase();
       if (!FACE_COLOR_MATERIALS[letter]) {
@@ -503,16 +573,17 @@ async function applyFaceColorCoding() {
     const groupFields = extractViewGroupFields(psets);
     Object.keys(groupFields).forEach((fieldKey) => {
       const { label, value } = groupFields[fieldKey];
-      const normValue = normalizeForMatch(value);
+      const { key: normValue, display } = stripFieldWord(fieldKey, value);
       if (!viewGroups.has(fieldKey)) viewGroups.set(fieldKey, new Map());
       const valueMap = viewGroups.get(fieldKey);
-      if (!valueMap.has(normValue)) valueMap.set(normValue, { label, value, ids: new Set() });
+      if (!valueMap.has(normValue)) valueMap.set(normValue, { label, value: display, ids: new Set() });
       valueMap.get(normValue).ids.add(id);
     });
   }
 
   updateFaceColorSubsets();
   buildViewButtonsUI();
+  rebuildMinimap();
 }
 
 // Recria os subsets de cor por letra do FACE considerando apenas os ids
@@ -575,7 +646,10 @@ function clearModel() {
   treeRoot.innerHTML = "";
   exit2DView();
   viewGroups = new Map();
+  elementInfo = new Map();
+  elementBoxesCache = null;
   buildViewButtonsUI();
+  rebuildMinimap();
 }
 
 function collectGeometryIds(model) {
@@ -664,14 +738,16 @@ function computeBoxForIds(model, idSet) {
 }
 
 /* =====================================================================
-   Vistas 2D — planta, laterais e cortes transversais (estilo folha do
+   Vistas 2D — planta, tabuleiro, laterais e cortes (estilo folha do
    Revit): câmera ortográfica sem rotação (só pan e zoom), fundo de papel,
    o que é cortado em cinza com contorno escuro, o que está além em
    "projeção" (preenchimento claro + linhas), danos hachurados na cor da
-   FACE. Os desenhos ficam na camada LAYER_2D, que só a câmera
-   ortográfica enxerga — o modelo 3D continua intacto na camada 0.
+   FACE. Os desenhos ficam em camadas próprias (LAYER_2D para a vista
+   principal, LAYER_MINI para a mini planta) — o modelo 3D continua
+   intacto na camada 0.
    ===================================================================== */
 const LAYER_2D = 1;
+const LAYER_MINI = 2;
 
 // Eixo horizontal predominante do modelo ("x" ou "z", em coordenadas do
 // three.js), calculado ao carregar. O web-ifc converte IFC→three como
@@ -690,53 +766,85 @@ function bridgeRightSide() {
 
 const orthoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100000);
 orthoCamera.layers.set(LAYER_2D);
-[hemiLight, dirLight, dirLight2].forEach((l) => l.layers.enable(LAYER_2D));
+const miniCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100000);
+miniCamera.layers.set(LAYER_MINI);
+[hemiLight, dirLight, dirLight2].forEach((l) => { l.layers.enable(LAYER_2D); l.layers.enable(LAYER_MINI); });
 let orthoHalfHeight = 10;
 
 // view2D: null no modo 3D; no modo 2D guarda a definição da vista atual
-// { kind: "plan"|"side"|"section", title, forward, up, planes, flipped, spec }
 let view2D = null;
 let drawingRoot = null;
+let miniRoot = null;
+let miniMarker = null;
+let miniDef = null;
+const paperColor = new THREE.Color(0xffffff);
 orthoCameraReady = true;
 
 function drawingPalette() {
   const dark = document.documentElement.getAttribute("data-theme") === "dark";
   return dark
-    ? { paper: 0x1d1f23, fill: 0x24272c, planLower: 0x3b3f46, edge: 0x7d838d, edgeStrong: 0xd5d9df, cut: 0x565b63, cutEdge: 0xeef0f2 }
-    : { paper: 0xffffff, fill: 0xffffff, planLower: 0xe1e1e1, edge: 0x9b9b9b, edgeStrong: 0x3f3f3f, cut: 0xd1d1d1, cutEdge: 0x3a3a3a };
+    ? { paper: 0x1d1f23, fill: 0x24272c, planLower: 0x3b3f46, edge: 0x7d838d, edgeStrong: 0xd5d9df, cut: 0x565b63, cutEdge: 0xeef0f2, marker: 0x4ea1ff }
+    : { paper: 0xffffff, fill: 0xffffff, planLower: 0xe1e1e1, edge: 0x9b9b9b, edgeStrong: 0x3f3f3f, cut: 0xd1d1d1, cutEdge: 0x3a3a3a, marker: 0x1677ff };
 }
+paperColor.setHex(drawingPalette().paper);
 
-function updateOrthoFrustum() {
-  const w = viewport.clientWidth || 1;
-  const h = viewport.clientHeight || 1;
-  const aspect = w / h;
-  orthoCamera.left = -orthoHalfHeight * aspect;
-  orthoCamera.right = orthoHalfHeight * aspect;
-  orthoCamera.top = orthoHalfHeight;
-  orthoCamera.bottom = -orthoHalfHeight;
-  orthoCamera.updateProjectionMatrix();
-}
-
-// Enquadra a câmera ortográfica numa caixa, olhando na direção `forward`
-// com `up` para cima na tela.
-function fitOrthoToBox(box, forward, up, margin = 1.12) {
-  if (!box || box.isEmpty()) return;
+// Posiciona uma câmera ortográfica enquadrando a caixa, olhando na direção
+// `forward` com `up` para cima na tela. Devolve a meia-altura do frustum.
+function placeOrthoCamera(cam, box, forward, up, aspect, margin) {
   const size = box.getSize(new THREE.Vector3());
   const center = box.getCenter(new THREE.Vector3());
   const right = new THREE.Vector3().crossVectors(forward, up).normalize();
   const width = Math.abs(size.x * right.x) + Math.abs(size.y * right.y) + Math.abs(size.z * right.z);
   const height = Math.abs(size.x * up.x) + Math.abs(size.y * up.y) + Math.abs(size.z * up.z);
-  const aspect = (viewport.clientWidth || 1) / (viewport.clientHeight || 1);
-  orthoHalfHeight = Math.max(height / 2, width / 2 / aspect, 0.5) * margin;
+  const halfH = Math.max(height / 2, width / 2 / aspect, 0.5) * margin;
 
   const diag = Math.max(size.length(), 1);
   const span = (modelBox ? modelBox.getSize(new THREE.Vector3()).length() : diag) + diag;
-  orthoCamera.up.copy(up);
-  orthoCamera.position.copy(center).addScaledVector(forward, -span);
-  orthoCamera.near = 0.1;
-  orthoCamera.far = span * 3;
-  orthoCamera.zoom = 1;
-  orthoCamera.lookAt(center);
+  cam.up.copy(up);
+  cam.position.copy(center).addScaledVector(forward, -span);
+  cam.near = 0.1;
+  cam.far = span * 3;
+  cam.zoom = 1;
+  cam.lookAt(center);
+  cam.left = -halfH * aspect;
+  cam.right = halfH * aspect;
+  cam.top = halfH;
+  cam.bottom = -halfH;
+  cam.updateProjectionMatrix();
+  cam.updateMatrixWorld();
+  return halfH;
+}
+
+function updateOrthoFrustum() {
+  const aspect = (viewport.clientWidth || 1) / (viewport.clientHeight || 1);
+  orthoCamera.left = -orthoHalfHeight * aspect;
+  orthoCamera.right = orthoHalfHeight * aspect;
+  orthoCamera.top = orthoHalfHeight;
+  orthoCamera.bottom = -orthoHalfHeight;
+  orthoCamera.updateProjectionMatrix();
+  if (miniDef) fitMiniCamera();
+}
+
+function fitOrthoToBox(box, forward, up, margin = 1.08) {
+  if (!box || box.isEmpty()) return;
+  const W = viewport.clientWidth || 1;
+  const H = viewport.clientHeight || 1;
+  // área livre do desenho: abaixo da barra da vista, acima da dica de
+  // navegação e à esquerda da mini planta (quando ela está aberta)
+  const left = 12, top = 58, bottom = H - 36;
+  let right = W - 12;
+  if (!minimapEl.classList.contains("hidden") && !minimapEl.classList.contains("collapsed")) {
+    right = W - (minimapEl.offsetWidth + 24);
+  }
+  const regionW = Math.max(right - left, 120);
+  const regionH = Math.max(bottom - top, 120);
+  const halfRegion = placeOrthoCamera(orthoCamera, box, forward, up, regionW / regionH, margin);
+  orthoHalfHeight = halfRegion * H / regionH;
+  const worldPerPx = (2 * orthoHalfHeight) / H;
+  const rightVec = new THREE.Vector3().crossVectors(forward, up).normalize();
+  const dx = (left + right) / 2 - W / 2;
+  const dy = (top + bottom) / 2 - H / 2;
+  orthoCamera.position.addScaledVector(rightVec, -dx * worldPerPx).addScaledVector(up, dy * worldPerPx);
   updateOrthoFrustum();
   orthoCamera.updateMatrixWorld();
 }
@@ -780,9 +888,16 @@ canvas.addEventListener("wheel", (e) => {
   orthoCamera.updateMatrixWorld();
 }, { passive: false });
 
-function visibleElementIds() {
+// ids desenhados: os visíveis (respeita ocultar/isolar), menos os
+// excluídos pela vista. A mini planta ignora o isolamento pra continuar
+// servindo de mapa da obra inteira.
+function drawableIds(excludeIds, ignoreIsolation) {
   const ids = new Set();
-  allElementIds.forEach((id) => { if (!isElementHidden(id)) ids.add(id); });
+  allElementIds.forEach((id) => {
+    if (excludeIds && excludeIds.has(id)) return;
+    const hidden = ignoreIsolation ? hiddenIds.has(id) : isElementHidden(id);
+    if (!hidden) ids.add(id);
+  });
   return ids;
 }
 
@@ -790,6 +905,84 @@ function faceLetterById() {
   const map = new Map();
   faceColorAssignments.forEach((set, letter) => set.forEach((id) => map.set(id, letter)));
   return map;
+}
+
+// Caixa (em coordenadas de mundo) de cada elemento — uma passada pelos
+// vértices, guardada até trocar de modelo.
+let elementBoxesCache = null;
+function getElementBoxes() {
+  if (elementBoxesCache) return elementBoxesCache;
+  const map = new Map();
+  if (!currentModel) return map;
+  const posAttr = currentModel.geometry.getAttribute("position");
+  const idAttr = currentModel.geometry.getAttribute("expressID");
+  const mw = currentModel.matrixWorld;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < posAttr.count; i++) {
+    const id = idAttr.getX(i);
+    v.fromBufferAttribute(posAttr, i).applyMatrix4(mw);
+    let b = map.get(id);
+    if (!b) { b = new THREE.Box3(); map.set(id, b); }
+    b.expandByPoint(v);
+  }
+  elementBoxesCache = map;
+  return map;
+}
+
+function groupBox(entry) {
+  if (!entry._box) entry._box = computeBoxForIds(currentModel, entry.ids);
+  return entry._box;
+}
+
+// Fotos de drone (DC_FOTOS_DRONE) não são estrutura: ficam fora de todas
+// as vistas 2D e da mini planta.
+function droneIds() {
+  const out = new Set();
+  elementInfo.forEach((info, id) => { if (info.family.startsWith("dc fotos drone")) out.add(id); });
+  return out;
+}
+
+// Vista PLANTA: sem pavimento, sem os danos de pista e sem as fotos de
+// drone. Vista TABULEIRO: só sem as fotos de drone.
+function planExcludedIds(variant) {
+  const out = new Set();
+  elementInfo.forEach((info, id) => {
+    if (info.family.startsWith("dc fotos drone")) { out.add(id); return; }
+    if (variant !== "planta") return;
+    if (!info.isDano && info.family.includes("pavimento")) out.add(id);
+    else if (info.isDano && isPistaDanoName(info.nome)) out.add(id);
+  });
+  return out;
+}
+
+function isVigaId(id) {
+  const info = elementInfo.get(id);
+  if (!info || info.isDano) return false;
+  return /\b(viga|longarina|transversina)\b/.test(info.family);
+}
+
+// longarina = mais comprida no sentido da obra do que na transversal
+function isLongitudinal(id) {
+  const b = getElementBoxes().get(id);
+  if (!b) return false;
+  const size = b.getSize(new THREE.Vector3());
+  const A = bridgeDirection(), R = bridgeRightSide();
+  const extA = Math.abs(size.x * A.x) + Math.abs(size.z * A.z);
+  const extR = Math.abs(size.x * R.x) + Math.abs(size.z * R.z);
+  return extA >= extR;
+}
+
+// danos encostados numa caixa (ex.: na face de um apoio) — entram na
+// fatia do corte pra não serem cortados pela metade
+function danoBoxesNear(box, pad) {
+  const boxes = getElementBoxes();
+  const grown = box.clone().expandByScalar(pad);
+  const out = [];
+  faceColorAssignments.forEach((set) => set.forEach((id) => {
+    const b = boxes.get(id);
+    if (b && !hiddenIds.has(id) && b.intersectsBox(grown)) out.push(b);
+  }));
+  return out;
 }
 
 // Material de preenchimento hachurado (linhas verticais em espaço de tela)
@@ -817,31 +1010,27 @@ function makeHatchMaterial(colorHex, planes) {
   return mat;
 }
 
-function disposeDrawing() {
-  if (!drawingRoot) return;
-  scene.remove(drawingRoot);
-  drawingRoot.traverse((o) => {
+function disposeObject(root) {
+  if (!root) return;
+  scene.remove(root);
+  root.traverse((o) => {
     if (o.geometry) o.geometry.dispose();
     if (o.material) o.material.dispose();
   });
+}
+
+function disposeDrawing() {
+  disposeObject(drawingRoot);
   drawingRoot = null;
 }
 
-function setLayer2D(obj) {
-  obj.traverse((o) => o.layers.set(LAYER_2D));
-}
-
-// Monta (ou remonta) o desenho da vista 2D atual a partir da geometria do
-// modelo: uma única passada pelos triângulos separa os elementos visíveis
-// em categorias (elementos comuns, faixa superior/inferior na planta,
-// danos por letra de FACE), cada uma com seu preenchimento + arestas.
-function rebuild2DView() {
-  disposeDrawing();
-  if (!view2D || !currentModel) return;
-
+// Monta o desenho de uma vista a partir da geometria do modelo: uma única
+// passada pelos triângulos separa os elementos em categorias (elementos
+// comuns, faixa superior/inferior na planta, danos por letra de FACE),
+// cada uma com seu preenchimento + arestas. Nos cortes, preenche a seção
+// cortada (stencil) e desenha o contorno dela.
+function buildDrawing(def, layer, { ignoreIsolation = false } = {}) {
   const pal = drawingPalette();
-  scene.background = new THREE.Color(pal.paper);
-
   const geom = currentModel.geometry;
   const posAttr = geom.getAttribute("position");
   const idAttr = geom.getAttribute("expressID");
@@ -850,35 +1039,32 @@ function rebuild2DView() {
   const vIndex = (k) => (index ? index[k] : k);
   const mw = currentModel.matrixWorld;
 
-  const visible = visibleElementIds();
+  const visible = drawableIds(def.excludeIds, ignoreIsolation);
   const faceOf = faceLetterById();
-  const planes = view2D.planes;
+  const planes = def.planes;
 
   // Planta: elementos cuja base fica na metade de cima da altura visível
-  // (tabuleiro, vigas, transversinas, travessas, guarda-corpo...) ficam
-  // transparentes, com contorno forte; os de baixo (pilares, blocos,
-  // fundações) ficam opacos — assim dá pra enxergar o que está sob o
-  // tabuleiro sem perder o contorno dele.
+  // (tabuleiro, vigas, transversinas, travessas...) ficam transparentes,
+  // com contorno forte; os de baixo (pilares, blocos, fundações) opacos.
   let upperIds = null;
-  if (view2D.kind === "plan") {
-    const minYById = new Map();
-    const v = new THREE.Vector3();
+  if (def.kind === "plan" && !def.opaque) {
+    const boxes = getElementBoxes();
     let yMin = Infinity, yMax = -Infinity;
-    for (let i = 0; i < posAttr.count; i++) {
-      const id = idAttr.getX(i);
-      if (!visible.has(id)) continue;
-      v.fromBufferAttribute(posAttr, i).applyMatrix4(mw);
-      if (v.y < yMin) yMin = v.y;
-      if (v.y > yMax) yMax = v.y;
-      const cur = minYById.get(id);
-      if (cur === undefined || v.y < cur) minYById.set(id, v.y);
-    }
+    visible.forEach((id) => {
+      const b = boxes.get(id);
+      if (!b) return;
+      yMin = Math.min(yMin, b.min.y);
+      yMax = Math.max(yMax, b.max.y);
+    });
     const threshold = yMin + (yMax - yMin) * 0.5;
     upperIds = new Set();
-    minYById.forEach((minY, id) => { if (minY >= threshold) upperIds.add(id); });
+    visible.forEach((id) => {
+      const b = boxes.get(id);
+      if (b && b.min.y >= threshold) upperIds.add(id);
+    });
   }
 
-  const buckets = new Map(); // categoria -> array de índices
+  const buckets = new Map();
   const allIdx = [];
   const push = (key, a, b, c) => {
     let arr = buckets.get(key);
@@ -910,23 +1096,16 @@ function rebuild2DView() {
   };
   const addFillAndEdges = (indices, fillMat, edgeColor, opts = {}) => {
     const g = makeGeom(indices);
-    if (fillMat) {
-      const mesh = new THREE.Mesh(g, fillMat);
-      mesh.renderOrder = opts.fillOrder || 3;
-      modelSpace.add(mesh);
-    }
-    const edges = new THREE.EdgesGeometry(g, 25);
-    const lineMat = new THREE.LineBasicMaterial({
-      color: edgeColor,
-      clippingPlanes: planes,
-      depthTest: opts.edgeDepthTest !== false,
-    });
-    const lines = new THREE.LineSegments(edges, lineMat);
+    const mesh = new THREE.Mesh(g, fillMat);
+    mesh.renderOrder = opts.fillOrder || 3;
+    modelSpace.add(mesh);
+    const lines = new THREE.LineSegments(
+      new THREE.EdgesGeometry(g, 25),
+      new THREE.LineBasicMaterial({ color: edgeColor, clippingPlanes: planes })
+    );
     lines.renderOrder = opts.edgeOrder || 4;
     modelSpace.add(lines);
-    if (!fillMat) g.dispose();
   };
-
   const opaqueFill = (color) => new THREE.MeshBasicMaterial({
     color, clippingPlanes: planes,
     polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
@@ -934,8 +1113,7 @@ function rebuild2DView() {
 
   buckets.forEach((indices, key) => {
     if (key.startsWith("dano-")) {
-      const letter = key.slice(5);
-      const color = FACE_COLOR_HEX[letter];
+      const color = FACE_COLOR_HEX[key.slice(5)];
       addFillAndEdges(indices, makeHatchMaterial(color, planes), color, { fillOrder: 6, edgeOrder: 7 });
     } else if (key === "upper") {
       const mat = new THREE.MeshBasicMaterial({
@@ -946,16 +1124,12 @@ function rebuild2DView() {
     } else if (key === "lower") {
       addFillAndEdges(indices, opaqueFill(pal.planLower), pal.edge);
     } else {
-      addFillAndEdges(indices, opaqueFill(pal.fill), pal.edge);
+      addFillAndEdges(indices, opaqueFill(pal.fill), def.kind === "plan" ? pal.edgeStrong : pal.edge);
     }
   });
 
-  // Cortes: preenche a seção cortada (técnica de stencil — conta quantas
-  // faces de cada sólido ficam atrás do plano de corte; onde a contagem é
-  // ímpar, o ponto está "dentro" do material cortado) e desenha o contorno
-  // da seção calculando a interseção de cada triângulo com o plano.
   const contentBox = new THREE.Box3();
-  if (view2D.kind === "section" && allIdx.length) {
+  if (def.kind === "section" && allIdx.length) {
     const cutPlane = planes[0];
     const allGeom = makeGeom(allIdx);
     const stencilBase = {
@@ -976,11 +1150,12 @@ function rebuild2DView() {
     frontMesh.renderOrder = 1;
     modelSpace.add(backMesh, frontMesh);
 
-    // contorno da seção + caixa do conteúdo dentro da fatia
+    // contorno da seção (interseção triângulo × plano) + caixa do conteúdo
     const segs = [];
     const p = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
     const d = [0, 0, 0];
-    const towardCamera = view2D.forward.clone().multiplyScalar(-0.002);
+    const towardCamera = def.forward.clone().multiplyScalar(-0.002);
+    const farPlanes = planes.slice(1);
     for (let k = 0; k < allIdx.length; k += 3) {
       for (let j = 0; j < 3; j++) {
         p[j].fromBufferAttribute(posAttr, allIdx[k + j]).applyMatrix4(mw);
@@ -991,52 +1166,58 @@ function rebuild2DView() {
       for (let j = 0; j < 3; j++) {
         const j2 = (j + 1) % 3;
         if ((d[j] > 0 && d[j2] < 0) || (d[j] < 0 && d[j2] > 0)) {
-          const t = d[j] / (d[j] - d[j2]);
-          pts.push(new THREE.Vector3().lerpVectors(p[j], p[j2], t));
+          pts.push(new THREE.Vector3().lerpVectors(p[j], p[j2], d[j] / (d[j] - d[j2])));
         } else if (d[j] === 0) {
           pts.push(p[j].clone());
         }
       }
       if (pts.length >= 2) {
-        const farPlanes = planes.slice(1);
         if (farPlanes.some((pl) => pl.distanceToPoint(pts[0]) < 0 && pl.distanceToPoint(pts[1]) < 0)) continue;
-        segs.push(pts[0].add(towardCamera), pts[1].add(towardCamera));
         contentBox.expandByPoint(pts[0]).expandByPoint(pts[1]);
+        segs.push(pts[0].add(towardCamera), pts[1].add(towardCamera));
       }
     }
     if (segs.length) {
-      const cutGeom = new THREE.BufferGeometry().setFromPoints(segs);
-      const cutLines = new THREE.LineSegments(cutGeom, new THREE.LineBasicMaterial({ color: pal.cutEdge }));
+      const cutLines = new THREE.LineSegments(
+        new THREE.BufferGeometry().setFromPoints(segs),
+        new THREE.LineBasicMaterial({ color: pal.cutEdge })
+      );
       cutLines.renderOrder = 8;
       root.add(cutLines);
     }
 
-    // plano de tampa: só pinta onde o stencil ficou diferente de zero
+    // tampa: só pinta onde o stencil ficou diferente de zero (material cortado)
     const capSize = (modelBox ? modelBox.getSize(new THREE.Vector3()).length() : 100) * 3;
-    const capMat = new THREE.MeshBasicMaterial({
-      color: pal.cut,
-      stencilWrite: true, stencilRef: 0, stencilFunc: THREE.NotEqualStencilFunc,
-      stencilFail: THREE.ReplaceStencilOp, stencilZFail: THREE.ReplaceStencilOp, stencilZPass: THREE.ReplaceStencilOp,
-    });
-    const cap = new THREE.Mesh(new THREE.PlaneGeometry(capSize, capSize), capMat);
-    const center = (modelBox ? modelBox.getCenter(new THREE.Vector3()) : new THREE.Vector3());
+    const cap = new THREE.Mesh(
+      new THREE.PlaneGeometry(capSize, capSize),
+      new THREE.MeshBasicMaterial({
+        color: pal.cut,
+        stencilWrite: true, stencilRef: 0, stencilFunc: THREE.NotEqualStencilFunc,
+        stencilFail: THREE.ReplaceStencilOp, stencilZFail: THREE.ReplaceStencilOp, stencilZPass: THREE.ReplaceStencilOp,
+      })
+    );
+    const center = modelBox ? modelBox.getCenter(new THREE.Vector3()) : new THREE.Vector3();
     cutPlane.projectPoint(center, cap.position);
-    cap.lookAt(cap.position.clone().sub(view2D.forward));
+    cap.lookAt(cap.position.clone().sub(def.forward));
     cap.renderOrder = 2;
     cap.onAfterRender = (r) => r.clearStencil();
     root.add(cap);
   } else {
-    const v = new THREE.Vector3();
-    for (let i = 0; i < posAttr.count; i++) {
-      if (!visible.has(idAttr.getX(i))) continue;
-      contentBox.expandByPoint(v.fromBufferAttribute(posAttr, i).applyMatrix4(mw));
-    }
+    const boxes = getElementBoxes();
+    visible.forEach((id) => { const b = boxes.get(id); if (b) contentBox.union(b); });
   }
 
-  setLayer2D(root);
+  root.traverse((o) => o.layers.set(layer));
+  return { root, contentBox: contentBox.isEmpty() ? (modelBox ? modelBox.clone() : null) : contentBox };
+}
+
+function rebuild2DView() {
+  disposeDrawing();
+  if (!view2D || !currentModel) return;
+  const { root, contentBox } = buildDrawing(view2D, LAYER_2D);
   scene.add(root);
   drawingRoot = root;
-  view2D.contentBox = contentBox.isEmpty() ? (modelBox ? modelBox.clone() : null) : contentBox;
+  view2D.contentBox = contentBox;
 }
 
 const view2DBar = document.getElementById("view2d-bar");
@@ -1046,59 +1227,130 @@ const view2DExit = document.getElementById("view2d-exit");
 const hintTextEl = document.getElementById("hint-text");
 const HINT_3D = hintTextEl ? hintTextEl.textContent : "";
 
-// Monta a definição de uma vista a partir do pedido do botão:
-// spec = { kind: "plan" } | { kind: "side", side: "right"|"left" } |
-//        { kind: "section", label, ids, mode: "front"|"middle" }
+// 20% da distância até o apoio/transição vizinho do lado de onde se olha
+// (igual às linhas de corte do exemplo), entre 1,5 m e 8 m — longe o
+// bastante pra que nada do corte encoste nos danos do apoio.
+function apoioCutOffset(box, forward) {
+  const c = box.getCenter(new THREE.Vector3()).dot(forward);
+  let gap = Infinity;
+  ["apoio", "transicao"].forEach((k) => {
+    const m = viewGroups.get(k);
+    if (!m) return;
+    m.forEach((entry) => {
+      const b = groupBox(entry);
+      if (!b) return;
+      const nc = b.getCenter(new THREE.Vector3()).dot(forward);
+      if (nc < c - 0.5) gap = Math.min(gap, c - nc);
+    });
+  });
+  if (!isFinite(gap) && modelBox) {
+    const lo = Math.min(modelBox.min.dot(forward), modelBox.max.dot(forward));
+    gap = c - lo;
+  }
+  if (!isFinite(gap)) gap = 15;
+  return Math.min(Math.max(gap * 0.2, 1.5), 8);
+}
+
+// Monta a definição de uma vista a partir do pedido:
+// { kind: "plan", variant: "planta"|"tabuleiro" }
+// { kind: "side", side: "right"|"left" }
+// { kind: "section", mode: "apoio"|"transicao"|"tramo"|"element"|"station", ids?, station?, label }
+// { kind: "section", axis: "long", ids, label }   (corte longitudinal)
 function buildViewDefinition(spec, flipped) {
   const A = bridgeDirection();
   const R = bridgeRightSide();
   if (spec.kind === "plan") {
     // de cima, sentido crescente da obra para a direita, lado esquerdo em
     // cima (com a obra ao longo do X do IFC, isso é o norte do Revit)
-    return { kind: "plan", title: "PLANTA", forward: new THREE.Vector3(0, -1, 0), up: R.clone().negate(), planes: [] };
+    const tab = spec.variant === "tabuleiro";
+    return {
+      kind: "plan", opaque: tab, title: tab ? "TABULEIRO" : "PLANTA",
+      forward: new THREE.Vector3(0, -1, 0), up: R.clone().negate(), planes: [],
+      excludeIds: planExcludedIds(spec.variant),
+    };
   }
   if (spec.kind === "side") {
     const right = spec.side === "right";
     return {
-      kind: "side",
-      title: right ? "LATERAL DIREITA" : "LATERAL ESQUERDA",
-      forward: right ? R.clone().negate() : R.clone(),
-      up: WORLD_UP.clone(),
-      planes: [],
+      kind: "side", title: right ? "LATERAL DIREITA" : "LATERAL ESQUERDA",
+      forward: right ? R.clone().negate() : R.clone(), up: WORLD_UP.clone(), planes: [],
+      excludeIds: droneIds(),
     };
   }
-  // corte transversal: olha no sentido crescente da obra (lado direito
-  // fica à direita da tela); "Inverter sentido" olha do outro lado.
-  const box = computeBoxForIds(currentModel, spec.ids);
-  if (!box) return null;
-  // transições: por padrão olha a partir do vão da ponte em direção à
-  // ponta (mostra a face do encontro voltada para dentro, que é a que se
-  // inspeciona); apoios e tramos: sempre no sentido crescente da obra.
+
+  const eps = 0.05;
+  const makePlanes = (forward, cutAt, farAt) => [
+    new THREE.Plane(forward.clone(), -cutAt),
+    new THREE.Plane(forward.clone().negate(), farAt),
+  ];
+
+  // ---- corte longitudinal (viga): plano paralelo ao eixo da obra
+  if (spec.axis === "long") {
+    const box = computeBoxForIds(currentModel, spec.ids);
+    if (!box) return null;
+    // por padrão olha a viga pelo lado de fora mais próximo
+    let fromRight = modelBox
+      ? box.getCenter(new THREE.Vector3()).dot(R) >= modelBox.getCenter(new THREE.Vector3()).dot(R)
+      : true;
+    if (flipped) fromRight = !fromRight;
+    const forward = fromRight ? R.clone().negate() : R.clone();
+    const along = (pt) => pt.dot(forward);
+    let lo = Math.min(along(box.min), along(box.max));
+    const hi = Math.max(along(box.min), along(box.max));
+    danoBoxesNear(box, 0.6).forEach((b) => { lo = Math.min(lo, along(b.min), along(b.max)); });
+    return {
+      kind: "section", axis: "long", title: "CORTE LONGITUDINAL — " + spec.label,
+      forward, up: WORLD_UP.clone(), planes: makePlanes(forward, lo - 0.3, hi + eps),
+      excludeIds: droneIds(),
+      dirLabel: fromRight ? "LD" : "LE",
+      dirTitle: fromRight ? "Vendo o lado direito — clique para ver o lado esquerdo" : "Vendo o lado esquerdo — clique para ver o lado direito",
+      marker: { axis: "R", value: (lo - 0.3) * (forward.dot(R) > 0 ? 1 : -1), forward },
+    };
+  }
+
+  // ---- cortes transversais
   let lookBackward = false;
-  if (spec.inward && modelBox) {
-    const groupCenter = box.getCenter(new THREE.Vector3()).dot(A);
-    const modelCenter = modelBox.getCenter(new THREE.Vector3()).dot(A);
-    lookBackward = groupCenter < modelCenter;
+  let box = null;
+  if (spec.mode !== "station") {
+    box = computeBoxForIds(currentModel, spec.ids);
+    if (!box) return null;
+    // transições: por padrão olha a partir do vão em direção à ponta (face
+    // do encontro voltada para dentro, a que se inspeciona)
+    if (spec.mode === "transicao" && modelBox) {
+      lookBackward = box.getCenter(new THREE.Vector3()).dot(A) < modelBox.getCenter(new THREE.Vector3()).dot(A);
+    }
   }
   if (flipped) lookBackward = !lookBackward;
   const forward = lookBackward ? A.clone().negate() : A.clone();
   const along = (pt) => pt.dot(forward);
-  const lo = Math.min(along(box.min), along(box.max));
-  const hi = Math.max(along(box.min), along(box.max));
-  const eps = 0.03;
+
   let cutAt, farAt;
-  if (spec.mode === "middle") {
-    cutAt = (lo + hi) / 2;
-    farAt = hi + eps;
+  if (spec.mode === "station") {
+    const s = spec.station * (lookBackward ? -1 : 1);
+    cutAt = s;
+    farAt = s + 2.0;
   } else {
-    // corta logo antes do grupo: o que atravessa (tabuleiro, vigas) aparece
-    // cortado e o apoio/transição aparece em vista, como no Revit
-    cutAt = lo - eps;
-    farAt = hi + eps;
+    let lo = Math.min(along(box.min), along(box.max));
+    const hi = Math.max(along(box.min), along(box.max));
+    if (spec.mode === "tramo") {
+      cutAt = (lo + hi) / 2;
+      farAt = hi + eps;
+    } else {
+      danoBoxesNear(box, 0.6).forEach((b) => { lo = Math.min(lo, along(b.min), along(b.max)); });
+      const offset = spec.mode === "apoio" ? apoioCutOffset(box, forward) : 0.3;
+      cutAt = lo - offset;
+      farAt = hi + eps;
+    }
   }
-  const near = new THREE.Plane(forward.clone(), -cutAt);
-  const far = new THREE.Plane(forward.clone().negate(), farAt);
-  return { kind: "section", title: "CORTE — " + spec.label, forward, up: WORLD_UP.clone(), planes: [near, far] };
+  const crescente = !lookBackward;
+  return {
+    kind: "section", axis: "trans", title: "CORTE — " + spec.label,
+    forward, up: WORLD_UP.clone(), planes: makePlanes(forward, cutAt, farAt),
+    excludeIds: droneIds(),
+    dirLabel: crescente ? "Crescente" : "Decrescente",
+    dirTitle: crescente ? "Olhando no sentido crescente — clique para o decrescente" : "Olhando no sentido decrescente — clique para o crescente",
+    marker: { axis: "A", value: cutAt * (crescente ? 1 : -1), forward },
+  };
 }
 
 function enter2DView(spec, { flipped = false } = {}) {
@@ -1121,10 +1373,16 @@ function enter2DView(spec, { flipped = false } = {}) {
   if (view2D.contentBox) fitOrthoToBox(view2D.contentBox, def.forward, def.up);
 
   view2DTitle.textContent = def.title;
-  view2DFlip.classList.toggle("hidden", def.kind !== "section");
+  const hasDir = def.kind === "section";
+  view2DFlip.classList.toggle("hidden", !hasDir);
+  if (hasDir) {
+    view2DFlip.textContent = def.dirLabel;
+    view2DFlip.title = def.dirTitle;
+  }
   view2DBar.classList.remove("hidden");
   if (hintTextEl) hintTextEl.textContent = "Arrastar: mover · Roda: zoom · Clique: propriedades";
   markActiveViewButton();
+  updateMinimapMarker();
 }
 
 function exit2DView() {
@@ -1138,12 +1396,19 @@ function exit2DView() {
   if (hintTextEl) hintTextEl.textContent = HINT_3D;
   updateGridColor();
   markActiveViewButton();
+  updateMinimapMarker();
 }
 
-// Mantém o enquadramento atual e só redesenha (visibilidade/tema mudaram)
+// Redesenha mantendo o enquadramento (visibilidade/tema mudaram)
 function refresh2DView() {
   if (!view2D) return;
   rebuild2DView();
+}
+
+function onThemeChanged2D() {
+  paperColor.setHex(drawingPalette().paper);
+  refresh2DView();
+  rebuildMinimap();
 }
 
 view2DExit.addEventListener("click", exit2DView);
@@ -1156,24 +1421,188 @@ function fit2DToBox(box) {
   fitOrthoToBox(box, view2D.forward, view2D.up, 1.6);
 }
 
-let activeViewKey = null;
 function markActiveViewButton() {
-  activeViewKey = view2D ? view2D.spec.key : null;
+  const key = view2D ? view2D.spec.key : null;
   viewsContent.querySelectorAll(".view-btn").forEach((b) => {
-    b.classList.toggle("active", !!activeViewKey && b.dataset.viewKey === activeViewKey);
+    b.classList.toggle("active", !!key && b.dataset.viewKey === key);
   });
 }
+
+/* --------------------------------------------------------- mini planta */
+const minimapEl = document.getElementById("minimap");
+const minimapView = document.getElementById("minimap-view");
+const minimapToggle = document.getElementById("minimap-toggle");
+const minimapHead = minimapEl.querySelector(".minimap-head span");
+const MINIMAP_HINT = minimapHead.textContent;
+
+function fitMiniCamera() {
+  if (!miniDef || !miniDef.contentBox) return;
+  const w = minimapView.clientWidth || 300;
+  const h = minimapView.clientHeight || 170;
+  placeOrthoCamera(miniCamera, miniDef.contentBox, miniDef.forward, miniDef.up, w / h, 1.08);
+}
+
+function rebuildMinimap() {
+  disposeObject(miniRoot);
+  miniRoot = null;
+  if (!currentModel) {
+    miniDef = null;
+    minimapEl.classList.add("hidden");
+    updateMinimapMarker();
+    return;
+  }
+  minimapEl.classList.remove("hidden");
+  miniDef = buildViewDefinition({ kind: "plan", variant: "planta" }, false);
+  const { root, contentBox } = buildDrawing(miniDef, LAYER_MINI, { ignoreIsolation: true });
+  miniRoot = root;
+  scene.add(root);
+  miniDef.contentBox = contentBox;
+  fitMiniCamera();
+  updateMinimapMarker();
+}
+
+// Marca de corte na mini planta: a linha do corte aberto + setas no sentido
+// em que se está olhando (como a marca de corte do Revit).
+function updateMinimapMarker() {
+  disposeObject(miniMarker);
+  miniMarker = null;
+  if (!view2D || !view2D.marker || !miniDef || !miniDef.contentBox) return;
+  const { axis, value, forward } = view2D.marker;
+  const A = bridgeDirection(), R = bridgeRightSide();
+  const box = miniDef.contentBox;
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const lineDir = axis === "A" ? R : A;     // a linha corre na direção perpendicular ao corte
+  const normalDir = axis === "A" ? A : R;
+  const extent = Math.abs(size.x * lineDir.x) + Math.abs(size.z * lineDir.z);
+  const len = extent * 1.12;
+  const thick = Math.max(size.length() * 0.006, 0.05);
+  const y = box.max.y + 1;
+
+  const base = center.clone();
+  base.addScaledVector(normalDir, value - center.dot(normalDir));
+  base.y = y;
+
+  const mat = new THREE.MeshBasicMaterial({ color: drawingPalette().marker, depthTest: false, side: THREE.DoubleSide });
+  const group = new THREE.Group();
+  const bar = new THREE.Mesh(new THREE.PlaneGeometry(len, thick), mat);
+  bar.rotation.x = -Math.PI / 2;
+  const holder = new THREE.Group();
+  holder.add(bar);
+  holder.rotation.y = Math.atan2(-lineDir.z, lineDir.x);
+  holder.position.copy(base);
+  group.add(holder);
+
+  // setas nas duas pontas apontando para onde se olha
+  const arrowSize = thick * 4;
+  const fwd = new THREE.Vector3(forward.x, 0, forward.z).normalize();
+  const side = new THREE.Vector3().crossVectors(fwd, WORLD_UP).normalize();
+  [-1, 1].forEach((sgn) => {
+    const at = base.clone().addScaledVector(lineDir, sgn * len / 2);
+    const tip = at.clone().addScaledVector(fwd, arrowSize * 1.6);
+    const l = at.clone().addScaledVector(side, arrowSize);
+    const r = at.clone().addScaledVector(side, -arrowSize);
+    const g = new THREE.BufferGeometry().setFromPoints([tip, l, r]);
+    group.add(new THREE.Mesh(g, mat.clone()));
+  });
+
+  group.traverse((o) => { o.layers.set(LAYER_MINI); o.renderOrder = 50; });
+  scene.add(group);
+  miniMarker = group;
+}
+
+function renderMinimap() {
+  if (!miniRoot || minimapEl.classList.contains("hidden") || minimapEl.classList.contains("collapsed")) return;
+  const cr = canvas.getBoundingClientRect();
+  const r = minimapView.getBoundingClientRect();
+  const x = r.left - cr.left;
+  const y = cr.bottom - r.bottom;
+  if (r.width <= 0 || r.height <= 0) return;
+  const prevBg = scene.background;
+  scene.background = paperColor;
+  renderer.setScissorTest(true);
+  renderer.setViewport(x, y, r.width, r.height);
+  renderer.setScissor(x, y, r.width, r.height);
+  renderer.render(scene, miniCamera);
+  renderer.setScissorTest(false);
+  renderer.setViewport(0, 0, cr.width, cr.height);
+  scene.background = prevBg;
+}
+
+// Descobre o que está sob o cursor na mini planta e qual corte abrir:
+// transição > apoio > viga (longarina → longitudinal, transversina →
+// transversal) > corte transversal naquela posição do tabuleiro.
+let groupSpecById = new Map();
+function minimapTarget(clientX, clientY) {
+  if (!currentModel || !miniDef) return null;
+  const r = minimapView.getBoundingClientRect();
+  pointerNDC.x = ((clientX - r.left) / r.width) * 2 - 1;
+  pointerNDC.y = -((clientY - r.top) / r.height) * 2 + 1;
+  raycaster.setFromCamera(pointerNDC, miniCamera);
+  const hits = raycaster.intersectObject(currentModel, false);
+  let first = null;
+  let best = null;
+  for (const hit of hits) {
+    if (hit.faceIndex === undefined) continue;
+    const id = ifcManager.getExpressId(currentModel.geometry, hit.faceIndex);
+    if (hiddenIds.has(id) || miniDef.excludeIds.has(id)) continue;
+    if (!first) first = hit.point;
+    const g = groupSpecById.get(id);
+    let rank = 9;
+    if (g) rank = g.mode === "transicao" ? 0 : 1;
+    else if (isVigaId(id)) rank = 2;
+    if (rank < 9 && (!best || rank < best.rank)) best = { id, rank };
+    if (best && best.rank === 0) break;
+  }
+  if (best && best.rank <= 1) return groupSpecById.get(best.id);
+  if (best && best.rank === 2) {
+    const info = elementInfo.get(best.id) || {};
+    const label = ((info.family || "viga").toUpperCase() + (info.codigo ? " " + info.codigo : "")).trim();
+    if (isLongitudinal(best.id)) return { key: "long:" + best.id, kind: "section", axis: "long", ids: new Set([best.id]), label };
+    return { key: "elem:" + best.id, kind: "section", mode: "element", ids: new Set([best.id]), label };
+  }
+  if (first) {
+    const A = bridgeDirection();
+    const s = first.dot(A);
+    const start = modelBox ? Math.min(modelBox.min.dot(A), modelBox.max.dot(A)) : 0;
+    return { key: "station", kind: "section", mode: "station", station: s, label: "EST. " + (s - start).toFixed(2).replace(".", ",") + " m" };
+  }
+  return null;
+}
+
+minimapView.addEventListener("click", (e) => {
+  const spec = minimapTarget(e.clientX, e.clientY);
+  if (spec) enter2DView(spec);
+});
+
+let miniHoverPending = false;
+minimapView.addEventListener("pointermove", (e) => {
+  if (miniHoverPending) return;
+  miniHoverPending = true;
+  requestAnimationFrame(() => {
+    miniHoverPending = false;
+    const spec = minimapTarget(e.clientX, e.clientY);
+    if (!spec) { minimapHead.textContent = MINIMAP_HINT; return; }
+    minimapHead.textContent = "Abrir: " + (spec.axis === "long" ? "corte longitudinal — " : "corte — ") + spec.label;
+  });
+});
+minimapView.addEventListener("pointerleave", () => { minimapHead.textContent = MINIMAP_HINT; });
+
+minimapToggle.addEventListener("click", () => {
+  const collapsed = minimapEl.classList.toggle("collapsed");
+  minimapToggle.textContent = collapsed ? "+" : "–";
+});
 
 function naturalCompare(a, b) {
   return a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" });
 }
 
-// Monta os botões da aba "Vistas" a partir de viewGroups (populado em
-// applyFaceColorCoding, junto com a cor dos Danos, pra evitar uma segunda
-// varredura completa do modelo). Um grupo por campo (Tramo/Transição/
-// Apoio), com um botão por valor distinto encontrado.
+// Monta os botões do painel "Vistas": planta/tabuleiro/laterais sempre;
+// cortes por Transição/Apoio/Tramo a partir dos campos do bloco Texto
+// (populados em applyFaceColorCoding).
 function buildViewButtonsUI() {
   viewsContent.innerHTML = "";
+  groupSpecById = new Map();
 
   if (!currentModel) {
     viewsEmpty.classList.remove("hidden");
@@ -1202,24 +1631,26 @@ function buildViewButtonsUI() {
   };
 
   addGroup("Planta e laterais", [
-    { label: "PLANTA", spec: { key: "plan", kind: "plan" } },
+    { label: "PLANTA", spec: { key: "plan", kind: "plan", variant: "planta" } },
+    { label: "TABULEIRO", spec: { key: "tabuleiro", kind: "plan", variant: "tabuleiro" } },
     { label: "LATERAL DIREITA", spec: { key: "side-right", kind: "side", side: "right" } },
     { label: "LATERAL ESQUERDA", spec: { key: "side-left", kind: "side", side: "left" } },
   ]);
 
-  // cortes transversais: transições e apoios primeiro, tramos por último
   const sectionGroups = [
-    { key: "transicao", title: "Cortes — Transições", mode: "front" },
-    { key: "apoio", title: "Cortes — Apoios", mode: "front" },
-    { key: "tramo", title: "Cortes — Tramos", mode: "middle" },
+    { key: "transicao", title: "Cortes — Transições" },
+    { key: "apoio", title: "Cortes — Apoios" },
+    { key: "tramo", title: "Cortes — Tramos" },
   ];
-  sectionGroups.forEach(({ key, title, mode }) => {
+  sectionGroups.forEach(({ key, title }) => {
     const valueMap = viewGroups.get(key);
     if (!valueMap || !valueMap.size) return;
     const entries = Array.from(valueMap.values()).sort((a, b) => naturalCompare(a.value, b.value));
     addGroup(title, entries.map((entry) => {
       const label = (entry.label + " " + entry.value).toUpperCase();
-      return { label, spec: { key: key + ":" + normalizeForMatch(entry.value), kind: "section", label, ids: entry.ids, mode, inward: key === "transicao" } };
+      const spec = { key: key + ":" + normalizeForMatch(entry.value), kind: "section", mode: key, label, ids: entry.ids };
+      if (key !== "tramo") entry.ids.forEach((id) => { if (!groupSpecById.has(id)) groupSpecById.set(id, spec); });
+      return { label, spec };
     }));
   });
 
@@ -1599,6 +2030,7 @@ function pickAt(clientX, clientY) {
     if (planes.length && planes.some((pl) => pl.distanceToPoint(hit.point) < -1e-4)) continue;
     const expressID = ifcManager.getExpressId(currentModel.geometry, hit.faceIndex);
     if (isElementHidden(expressID)) continue;
+    if (view2D && view2D.excludeIds && view2D.excludeIds.has(expressID)) continue;
     const result = { expressID, point: hit.point };
     // na planta o tabuleiro fica transparente por cima de tudo: um dano
     // visível por baixo dele tem prioridade no clique
@@ -1920,6 +2352,7 @@ function rebuildVisibilityFilter() {
     updateTreeSelectableStates();
     updateFaceColorSubsets();
     refresh2DView();
+    rebuildMinimap();
     return;
   }
 
@@ -1941,6 +2374,7 @@ function rebuildVisibilityFilter() {
   updateTreeSelectableStates();
   updateFaceColorSubsets();
   refresh2DView();
+  rebuildMinimap();
 }
 
 // Atualiza o estado (des)habilitado de cada folha da árvore do modelo para
@@ -2078,13 +2512,20 @@ sidebarTabs.forEach((btn) => {
     const tab = btn.dataset.tab;
     tabProperties.classList.toggle("active", tab === "properties");
     tabTree.classList.toggle("active", tab === "tree");
-    tabViews.classList.toggle("active", tab === "views");
+    if (tabViews) tabViews.classList.toggle("active", tab === "views");
   });
 });
 
 toolTree.addEventListener("click", () => {
   sidebar.classList.toggle("collapsed");
   toolTree.classList.toggle("active", !sidebar.classList.contains("collapsed"));
+});
+
+const viewsPanel = document.getElementById("views-panel");
+const toolViews = document.getElementById("tool-views");
+toolViews.addEventListener("click", () => {
+  viewsPanel.classList.toggle("collapsed");
+  toolViews.classList.toggle("active", !viewsPanel.classList.contains("collapsed"));
 });
 
 /* =====================================================================

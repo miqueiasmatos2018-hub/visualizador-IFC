@@ -1677,6 +1677,7 @@ function applyMiniView() {
   miniCamera.updateProjectionMatrix();
   miniCamera.updateMatrixWorld();
   updateMinimapScrollbar();
+  updateMinimapTramoTag();
   minimapDirty = true;
 }
 
@@ -1866,7 +1867,9 @@ function minimapNDC(clientX, clientY) {
 // apoio > viga (longarina → longitudinal, transversina → transversal) >
 // corte transversal naquela posição do tabuleiro.
 let groupSpecById = new Map();
+let lastMiniPickId = null;   // elemento escolhido na última busca da planta
 function minimapPlanTarget(clientX, clientY) {
+  lastMiniPickId = null;
   if (!currentModel || !miniDef || miniLongRoot) return null;
   // elementos finos (vigas) viram 1–2 px na mini planta: além do ponto
   // exato, testa alguns pixels em volta procurando transição/apoio/viga
@@ -1880,7 +1883,7 @@ function minimapPlanTarget(clientX, clientY) {
       if (hit.faceIndex === undefined) continue;
       const id = ifcManager.getExpressId(currentModel.geometry, hit.faceIndex);
       if (hiddenIds.has(id) || (miniDef.excludeIds && miniDef.excludeIds.has(id))) continue;
-      if (o === 0 && !first) first = hit.point;
+      if (o === 0 && !first) { first = hit.point; lastMiniPickId = id; }
       const g = groupSpecById.get(id);
       let rank = 9;
       if (g) rank = g.mode === "transicao" ? 0 : 1;
@@ -1889,6 +1892,7 @@ function minimapPlanTarget(clientX, clientY) {
     }
     if (best && o === 0) break;  // o ponto exato já acertou algo útil
   }
+  if (best) lastMiniPickId = best.id;
   if (best && best.rank <= 1) return groupSpecById.get(best.id);
   if (best && best.rank === 2) {
     const info = elementInfo.get(best.id) || {};
@@ -2099,6 +2103,60 @@ function stepTramo(delta) {
 minimapPrev.addEventListener("click", () => stepTramo(-1));
 minimapNext.addEventListener("click", () => stepTramo(1));
 
+
+// Etiquetas sobre a mini planta: no alto, o tramo que está no centro dela
+// (quando há zoom); embaixo, o elemento sob o mouse.
+const minimapTramoTag = document.getElementById("minimap-tramo");
+const minimapElemTag = document.getElementById("minimap-elem");
+
+function elementLabel(id) {
+  const info = elementInfo.get(id);
+  if (!info) return "";
+  if (info.isDano) return (info.nome || "DANO").toUpperCase();
+  const fam = (info.family || "").toUpperCase();
+  return (fam + (info.codigo ? " " + info.codigo : "")).trim() || info.name;
+}
+
+function updateMinimapTramoTag() {
+  if (!miniBase || miniZoom <= 1.01 || !miniDef) { minimapTramoTag.classList.add("hidden"); return; }
+  const tramos = viewGroups.get("tramo");
+  if (!tramos) { minimapTramoTag.classList.add("hidden"); return; }
+  miniCamera.updateMatrixWorld();
+  const A = bridgeDirection();
+  const c = new THREE.Vector3(0, 0, 0).unproject(miniCamera).dot(A);
+  let best = null;
+  tramos.forEach((entry) => {
+    if (!entry._rangeA) entry._rangeA = rangeAlongIds(entry.ids, A);
+    if (!entry._rangeA) return;
+    const [lo, hi] = entry._rangeA;
+    if (c < lo || c > hi) return;
+    if (!best || hi - lo < best.len) best = { len: hi - lo, label: (entry.label + " " + entry.value).toUpperCase() };
+  });
+  minimapTramoTag.textContent = best ? best.label : "";
+  minimapTramoTag.classList.toggle("hidden", !best);
+}
+
+// elemento sob o mouse no modo longitudinal (ignora o que está fora da fatia)
+function minimapLongElementAt(clientX, clientY) {
+  if (!miniLongRoot || !view2D) return null;
+  raycaster.setFromCamera(minimapNDC(clientX, clientY), miniCamera);
+  const planes = view2D.planes || [];
+  for (const hit of raycaster.intersectObject(currentModel, false)) {
+    if (hit.faceIndex === undefined) continue;
+    if (planes.some((pl) => pl.distanceToPoint(hit.point) < -1e-4)) continue;
+    const id = ifcManager.getExpressId(currentModel.geometry, hit.faceIndex);
+    if (isElementHidden(id) || (view2D.excludeIds && view2D.excludeIds.has(id))) continue;
+    return id;
+  }
+  return null;
+}
+
+function setMinimapElemTag(id) {
+  const label = id !== null && id !== undefined ? elementLabel(id) : "";
+  minimapElemTag.textContent = label;
+  minimapElemTag.classList.toggle("hidden", !label);
+}
+
 let miniHoverPending = false;
 minimapCanvas.addEventListener("pointermove", (e) => {
   if (miniHoverPending) return;
@@ -2108,13 +2166,15 @@ minimapCanvas.addEventListener("pointermove", (e) => {
     if (miniLongRoot) {
       const t = minimapTramoAt(e.clientX, e.clientY);
       setMinimapHint(t ? "Zoom: " + t.label : null);
+      setMinimapElemTag(minimapLongElementAt(e.clientX, e.clientY));
       return;
     }
     const spec = minimapPlanTarget(e.clientX, e.clientY);
     setMinimapHint(spec ? "Abrir: " + (spec.axis === "long" ? "corte longitudinal — " : "corte — ") + spec.label : null);
+    setMinimapElemTag(lastMiniPickId);
   });
 });
-minimapCanvas.addEventListener("pointerleave", () => setMinimapHint());
+minimapCanvas.addEventListener("pointerleave", () => { setMinimapHint(); setMinimapElemTag(null); });
 
 minimapToggle.addEventListener("click", () => {
   const collapsed = minimapEl.classList.toggle("collapsed");

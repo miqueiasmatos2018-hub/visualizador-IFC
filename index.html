@@ -135,7 +135,11 @@
           </div>
           <button id="minimap-toggle" title="Recolher/expandir">–</button>
         </div>
-        <canvas id="minimap-canvas"></canvas>
+        <div id="minimap-stage">
+          <canvas id="minimap-canvas"></canvas>
+          <div id="minimap-tramo" class="minimap-tag hidden"></div>
+          <div id="minimap-elem" class="minimap-tag hidden"></div>
+        </div>
         <div id="minimap-scroll">
           <button id="minimap-prev" class="minimap-step hidden" title="Tramo anterior">‹</button>
           <div id="minimap-track" title="Arraste para rolar a mini planta"><div id="minimap-thumb"></div></div>

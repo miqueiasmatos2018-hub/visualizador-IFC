@@ -290,11 +290,39 @@ button {
 
 #minimap-toggle:hover { background: var(--panel-alt); color: var(--text); }
 
+#minimap-stage {
+  position: relative;
+  margin: 0 8px;
+}
+
+.minimap-tag {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 16px);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.minimap-tag.hidden { display: none; }
+#minimap-tramo { top: 6px; color: var(--accent); }
+#minimap-elem { bottom: 6px; }
+
 #minimap-canvas {
   display: block;
-  width: calc(100% - 16px);
+  width: 100%;
   height: 150px;
-  margin: 0 8px;
   border: 1px solid var(--border);
   border-radius: 6px;
   cursor: crosshair;
@@ -358,6 +386,7 @@ button {
   text-overflow: ellipsis;
 }
 
+#minimap.collapsed #minimap-stage,
 #minimap.collapsed #minimap-canvas,
 #minimap.collapsed #minimap-scroll {
   display: flex;

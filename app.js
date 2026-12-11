@@ -402,6 +402,16 @@ function matchesVazioName(name) {
   return /^vaz(io)?( |$)/.test(first);
 }
 
+// Nome exibido para elementos de dano: só "DANO_FACE_<letra>" (sempre sem
+// o S de RT_DANOS), tirado do Nome do elemento; sem letra, só "DANO".
+// Ex.: "RT_DANO_FACE:RT_DANO_FACE_D_DANO_RETANGULAR:5055925" → "DANO_FACE_D".
+function shortDanoName(name) {
+  const segs = (name || "").split(":");
+  const tryMatch = (str) => normalizeForMatch(str).replace(/[\s\-]+/g, "_").match(/danos?_face_([a-f])(?![a-z0-9])/);
+  const m = tryMatch(segs[1] || "") || tryMatch(name || "");
+  return m ? "DANO_FACE_" + m[1].toUpperCase() : "DANO";
+}
+
 function matchesTopographyName(name) {
   const firstSegment = normalizeForMatch(name).split(":")[0].trim();
   if (!firstSegment) return false;
@@ -2833,7 +2843,8 @@ async function showProperties(id) {
     propertiesContent.classList.remove("hidden");
 
     const name = ifcValueToString(itemProps && itemProps.Name) || ("Elemento #" + id);
-    propElementTitle.textContent = name;
+    propElementTitle.textContent = matchesRtDanoFamily(name) ? shortDanoName(name) : name;
+    propElementTitle.title = name;
     propElementType.textContent = ifcClass || "";
 
     propGroups.innerHTML = "";
@@ -2858,10 +2869,14 @@ async function showProperties(id) {
       ]);
     }
 
-    // conjuntos de propriedades (Psets) — inclui abas de texto como "Texto" do Revit
+    // conjuntos de propriedades (Psets) — inclui abas de texto como "Texto" do Revit.
+    // Ordem dos blocos: comuns → NOME (Pset_QuantityTakeOff), TEXTO, COTAS;
+    // danos → TEXTO, RESULTADOS DA ANÁLISE, COTAS.
+    const blocks = [];
     (psets || []).forEach((pset) => {
       const psetName = ifcValueToString(pset.Name) || "Propriedades";
       if (!showGroup(psetName)) return;
+      const norm = normalizeForMatch(psetName);
       let rows = [];
       (pset.HasProperties || []).forEach((p) => {
         if (!p || typeof p !== "object") return;
@@ -2871,9 +2886,21 @@ async function showProperties(id) {
         else if ("Value" in p) value = ifcValueToString(p.Value);
         rows.push([key, formatNumericValue(value)]);
       });
-      rows = processRowsForGroup(normalizeForMatch(psetName), rows, isDanoElement);
-      if (rows.length) appendPropGroup(psetName, rows);
+      rows = processRowsForGroup(norm, rows, isDanoElement);
+      let title = psetName;
+      if (norm === "pset_quantitytakeoff") {
+        // bloco renomeado para NOME, só com os valores (sem o rótulo "Reference")
+        title = "NOME";
+        rows = rows.map(([, v]) => [null, v]);
+      }
+      if (rows.length) blocks.push({ norm, title, rows });
     });
+    const order = isDanoElement
+      ? ["texto", "resultados da analise", "cotas"]
+      : ["pset_quantitytakeoff", "texto", "cotas"];
+    const rank = (n) => { const i = order.indexOf(n); return i < 0 ? order.length : i; };
+    blocks.sort((a, b) => rank(a.norm) - rank(b.norm));
+    blocks.forEach((b) => appendPropGroup(b.title, b.rows));
 
     // propriedades do tipo (IfcType associado)
     if (showGroup("Tipo")) {
@@ -2906,13 +2933,15 @@ function appendPropGroup(title, rows) {
   filtered.forEach(([key, value]) => {
     const row = document.createElement("div");
     row.className = "prop-row";
-    const k = document.createElement("div");
-    k.className = "prop-key";
-    k.textContent = key;
     const v = document.createElement("div");
     v.className = "prop-value";
     v.textContent = value;
-    row.appendChild(k);
+    if (key !== null && key !== undefined && key !== "") {
+      const k = document.createElement("div");
+      k.className = "prop-key";
+      k.textContent = key;
+      row.appendChild(k);
+    }
     row.appendChild(v);
     group.appendChild(row);
   });
@@ -3094,7 +3123,10 @@ function renderTreeNode(node, isRoot = false) {
   leaf.dataset.expressId = String(node.expressID);
   const info = elementInfo.get(node.expressID);
   leaf.innerHTML = '<span class="dot"></span><span class="tree-label"></span>';
-  leaf.querySelector(".tree-label").textContent = (info && info.name) || ("Elemento #" + node.expressID);
+  leaf.querySelector(".tree-label").textContent = info
+    ? (info.isDano ? shortDanoName(info.name) : (info.name || ("Elemento #" + node.expressID)))
+    : ("Elemento #" + node.expressID);
+  if (info && info.name) leaf.title = info.name;
   leaf.classList.toggle("tree-leaf-disabled", isElementHidden(node.expressID));
   leaf.addEventListener("click", () => {
     if (isElementHidden(node.expressID)) return;
@@ -3107,7 +3139,7 @@ function renderTreeNode(node, isRoot = false) {
   if (!info) {
     ifcManager.getItemProperties(currentModelID, node.expressID, false).then((props) => {
       const name = ifcValueToString(props && props.Name);
-      if (name) leaf.querySelector(".tree-label").textContent = name;
+      if (name) leaf.querySelector(".tree-label").textContent = matchesRtDanoFamily(name) ? shortDanoName(name) : name;
     }).catch(() => {});
   }
   return leaf;
